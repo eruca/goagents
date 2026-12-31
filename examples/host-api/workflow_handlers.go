@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -462,6 +463,8 @@ func (s *Server) handleWorkflowEvents(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, workflowToEventsResponse(run))
 }
 
+var errStepNeedsReconciliation = errors.New("workflow has an incomplete step commit")
+
 func (s *Server) handleRequeueWorkflow(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	stored, err := s.workflows.Get(r.Context(), id)
@@ -488,6 +491,18 @@ func (s *Server) handleRequeueWorkflow(w http.ResponseWriter, r *http.Request) {
 		if run.Status != workflowkit.StatusFailed && run.Status != workflowkit.StatusCancelled {
 			return run, errWorkflowNotRequeueable
 		}
+		if slices.Contains(run.CompletedSteps, "agent_review") && !hasApprovedResult(run) {
+			return run, errFinalApprovalRequired
+		}
+		// Older executors could persist a successful step before committing
+		// its output. Replaying that operation requires manual reconciliation.
+		for _, record := range run.StepRecords {
+			finished := record.Status == workflowkit.StatusSucceeded || record.Status == workflowkit.StatusWaitingApproval ||
+				(record.Status == workflowkit.StatusRunning && !record.EndedAt.IsZero())
+			if finished && !slices.Contains(run.CompletedSteps, record.Name) {
+				return run, errStepNeedsReconciliation
+			}
+		}
 		fromStatus := run.Status
 		run.Status = workflowkit.StatusPending
 		run.Error = ""
@@ -501,11 +516,16 @@ func (s *Server) handleRequeueWorkflow(w http.ResponseWriter, r *http.Request) {
 		if run.Metadata == nil {
 			run.Metadata = make(map[string]any)
 		}
+		delete(run.Metadata, "approval_attempt")
 		run.Metadata["run_mode"] = string(RunModeQueued)
 		appendRequeueEvent(run.Metadata, fromStatus, workflowkit.StatusPending, time.Now().UTC())
 		return run, nil
 	})
 	if err != nil {
+		if errors.Is(err, errFinalApprovalRequired) || errors.Is(err, errStepNeedsReconciliation) {
+			writeError(w, http.StatusConflict, "workflow_conflict", err.Error())
+			return
+		}
 		if errors.Is(err, errWorkflowNotRequeueable) {
 			writeError(w, http.StatusBadRequest, "invalid_request", "only failed or cancelled workflows can be requeued")
 			return
@@ -528,24 +548,44 @@ func (s *Server) handleApproveWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	id := r.PathValue("id")
+	tracker := newPendingShutdownTracker()
+	tracker.approvalAttempt = rand.Text()
 	handle, accepted := s.executions.Begin(id, executionFinalApproval, func(ctx context.Context) error {
-		return s.finalizeWorkflowShutdown(ctx, id)
+		return s.finalizeWorkflowShutdownTracked(ctx, id, tracker)
 	})
 	if !accepted {
 		writeHostDraining(w)
 		return
 	}
 	defer handle.Done()
+	current, err := s.workflows.Get(r.Context(), id)
+	if err != nil {
+		writeWorkflowStoreError(w, err)
+		return
+	}
 	// Binding the approval to the final-approval request keeps this route from
 	// resolving a pending tool approval, which only /agent-approve may answer.
-	run, err := s.executor.Approve(r.Context(), id, workflowkit.Approval{
-		ApprovalRef: "approval:" + id,
+	if current.Status != workflowkit.StatusWaitingApproval {
+		writeWorkflowStoreError(w, workflowkit.ErrInvalidTransition)
+		return
+	}
+	if current.ApprovalRef != "approval:"+id || current.OutputRef == "" {
+		writeWorkflowStoreError(w, workflowkit.ErrApprovalMismatch)
+		return
+	}
+	run, err := s.executor.ApproveOutput(r.Context(), id, current.OutputRef, workflowkit.Approval{
+		ApprovalRef: current.ApprovalRef,
 		AuditRef:    "audit:" + id + ":approval",
 		Metadata: map[string]any{
-			"approved_by":   identity.Subject,
-			"approval_note": req.Note,
+			"approved_by":         identity.Subject,
+			"approved_output_ref": current.OutputRef,
+			"approval_attempt":    tracker.approvalAttempt,
+			"approval_note":       req.Note,
 		},
 	})
+	if err != nil {
+		s.finishDisconnectedRequest(r.Context(), id, tracker)
+	}
 	if err != nil && run.Status == workflowkit.StatusFailed && run.Error != "" {
 		writeWorkflowRunError(w, run, err)
 		return

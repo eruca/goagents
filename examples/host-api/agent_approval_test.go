@@ -223,6 +223,9 @@ func TestHostAPIAgentToolApprovalRejectionDoesNotExecuteTool(t *testing.T) {
 	if checkpoint.Status != runkit.CheckpointRejected || checkpoint.Approval == nil || checkpoint.Approval.ApproverID != "operator-reject" {
 		t.Fatalf("rejected checkpoint = %#v", checkpoint)
 	}
+	if rr := workflowRequestForTest(t, server.Handler(), http.MethodPost, "/workflows/"+created.ID+"/requeue", nil); rr.Code != http.StatusConflict {
+		t.Fatalf("requeue without final approval returned %d, want conflict", rr.Code)
+	}
 }
 
 func TestHostAPIAgentToolApprovalResumesAfterRuntimeReopen(t *testing.T) {

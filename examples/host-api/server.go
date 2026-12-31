@@ -319,7 +319,7 @@ func NewServer(config Config) (*Server, error) {
 	server.executor = workflowkit.NewExecutor(workflows, []workflowkit.Step{
 		ingestStep{artifacts: artifacts},
 		server.agentStep(),
-		finalizeStep{artifacts: artifacts},
+		finalizeStep{artifacts: artifacts, runs: runs},
 	})
 	return server, nil
 }

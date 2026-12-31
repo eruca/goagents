@@ -311,6 +311,10 @@ Request body: none.
 Behavior:
 
 - Allowed only when the stored workflow status is `failed` or `cancelled`.
+- Returns `409 workflow_conflict` if a completed agent step lacks final
+  approval bound to its output, or a finished step record lacks the matching
+  completion marker. Review any receipts and reconcile ambiguous legacy data
+  before retrying. Expired and rejected tool pauses cannot skip final review.
 - Updates the same workflow id back to `pending`; it does not create a new
   workflow.
 - Clears the terminal error, current step, waiting approval fields, and any

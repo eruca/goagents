@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/eruca/goagents/artifactkit"
 	"github.com/eruca/goagents/runkit"
@@ -124,6 +125,89 @@ func TestDisconnectedSyncRequestLeavesNoUnleasedRunningWorkflow(t *testing.T) {
 	}
 }
 
+type lostResponseStore struct {
+	workflowkit.Store
+	lost bool
+}
+
+var errLostResponse = errors.New("step result committed but response lost")
+
+func (s *lostResponseStore) Update(ctx context.Context, id string, mutate func(workflowkit.WorkflowRun) (workflowkit.WorkflowRun, error)) (workflowkit.WorkflowRun, error) {
+	run, err := s.Store.Update(ctx, id, mutate)
+	if err == nil && !s.lost && len(run.StepRecords) > 0 && run.StepRecords[0].Status == workflowkit.StatusSucceeded {
+		s.lost = true
+		return workflowkit.WorkflowRun{}, errLostResponse
+	}
+	return run, err
+}
+
+type effectStep struct {
+	name  string
+	calls int
+}
+
+func (s *effectStep) Name() string { return s.name }
+func (s *effectStep) Run(context.Context, workflowkit.WorkflowRun) (workflowkit.StepResult, error) {
+	s.calls++
+	return workflowkit.StepResult{OutputRef: "receipt"}, nil
+}
+
+func TestRequeueAfterLostCommitResponseKeepsCompletedEffect(t *testing.T) {
+	s, err := NewServer(Config{RuntimeHome: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(context.Background())
+	ctx := t.Context()
+	// Leave a second step pending. A one-step workflow already reaches its
+	// terminal state in the same commit, and must not be requeued.
+	step, next := &effectStep{name: "effect"}, &effectStep{name: "confirm"}
+	s.executor = workflowkit.NewExecutor(&lostResponseStore{Store: s.workflows}, []workflowkit.Step{step, next})
+	const id = "lost-response"
+	doJSON[workflowResponse](t, s.Handler(), http.MethodPost, "/workflows", map[string]string{"id": id, "run_mode": "queued", "input": "once"})
+	if _, _, err := s.runOneQueuedWorkflow(ctx, ctx); !errors.Is(err, errLostResponse) {
+		t.Fatalf("expected lost commit response, got %v", err)
+	}
+	s.failExpiredQueuedWorkflows(ctx)
+	run, err := s.workflows.Get(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run.Status != workflowkit.StatusFailed || len(run.CompletedSteps) != 1 || run.CompletedSteps[0] != step.name || run.OutputRef != "receipt" || next.calls != 0 {
+		t.Fatalf("incomplete committed step: %+v", run)
+	}
+	doJSON[workflowResponse](t, s.Handler(), http.MethodPost, "/workflows/"+id+"/requeue", nil)
+	if _, _, err := s.runOneQueuedWorkflow(ctx, ctx); err != nil {
+		t.Fatal(err)
+	}
+	run, err = s.workflows.Get(ctx, id)
+	if err != nil || run.Status != workflowkit.StatusSucceeded || len(run.StepRecords) != 2 || step.calls != 1 || next.calls != 1 {
+		t.Fatalf("replayed effect: calls=%d run=%+v err=%v", step.calls, run, err)
+	}
+}
+
+func TestRequeueRefusesLegacyIncompleteStepCommit(t *testing.T) {
+	s, err := NewServer(Config{RuntimeHome: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(context.Background())
+	for _, status := range []workflowkit.Status{workflowkit.StatusSucceeded, workflowkit.StatusWaitingApproval, workflowkit.StatusRunning} {
+		run := workflowkit.WorkflowRun{ID: "partial", Status: workflowkit.StatusFailed, StepRecords: []workflowkit.StepRecord{{Name: "write", Attempt: 1, Status: status, EndedAt: time.Now()}}}
+		if err := s.workflows.Save(t.Context(), run); err != nil {
+			t.Fatal(err)
+		}
+		rr := workflowRequestForTest(t, s.Handler(), http.MethodPost, "/workflows/partial/requeue", nil)
+		if rr.Code != http.StatusConflict {
+			t.Fatalf("requeue with ambiguous side effect returned %d", rr.Code)
+		}
+		stored, err := s.workflows.Get(t.Context(), run.ID)
+		if err != nil || stored.Status != workflowkit.StatusFailed {
+			t.Fatalf("ambiguous run changed: %+v, %v", stored, err)
+		}
+	}
+}
+
 func TestDisconnectedRequestCannotFailAnotherHostsWorkflow(t *testing.T) {
 	s, err := NewServer(Config{RuntimeHome: t.TempDir()})
 	if err != nil {
@@ -168,6 +252,47 @@ func TestQueuedCleanupCannotInterruptNewOwner(t *testing.T) {
 	got, err := store.Get(t.Context(), run.ID)
 	if err != nil || got.Status != workflowkit.StatusRunning || got.LeaseOwner != "worker-b" {
 		t.Fatalf("obsolete cleanup interrupted successor: %+v %v", got, err)
+	}
+}
+
+func TestApprovalCannotClaimAChangedResult(t *testing.T) {
+	for _, phase := range []string{"running", "tool", "older-output"} {
+		t.Run(phase, func(t *testing.T) {
+			s, err := NewServer(Config{RuntimeHome: t.TempDir(), ApprovalAuthenticator: testApprovalAuthenticator{identity: ApprovalIdentity{Subject: "reviewer"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close(context.Background())
+			const id = "changed"
+			createWaitingWorkflow(t, s, id)
+			store := s.workflows
+			ready, err := store.Get(t.Context(), id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before := ready
+			switch phase {
+			case "running":
+				before.Status, before.ApprovalRef = workflowkit.StatusRunning, ""
+			case "tool":
+				before.ApprovalRef = "agent-approval:tool"
+			case "older-output":
+				before.OutputRef = "artifact:earlier:agent-output"
+			}
+			if err := store.Save(t.Context(), before); err != nil {
+				t.Fatal(err)
+			}
+			s.workflows = &afterLookupStore{Store: store, accept: func() {
+				if err := store.Save(t.Context(), ready); err != nil {
+					t.Fatal(err)
+				}
+			}}
+			rr := approveWorkflowRequestForTest(t, s.Handler(), id, map[string]string{"note": "approve"}, "Bearer test")
+			got, err := store.Get(t.Context(), id)
+			if err != nil || rr.Code != http.StatusConflict || got.Status != workflowkit.StatusWaitingApproval || got.AuditRef != ready.AuditRef || got.Metadata["approved_by"] != nil {
+				t.Fatalf("stale approval returned %d, stored status=%s audit=%q err=%v", rr.Code, got.Status, got.AuditRef, err)
+			}
+		})
 	}
 }
 
