@@ -2,6 +2,12 @@
 
 ## Approval checkpoints
 
+Checkpoint JSON compatibility alone cannot guarantee compatibility of the
+stored envelope or its record binding. Before switching from a legacy split
+module, drain pending approvals with the writer build or isolate workers by
+format. Preserve the original build, keys and backup for rollback. Keep
+authentication and binding checks enabled throughout.
+
 `CheckpointStore` persists the host-encrypted state needed to resume an Agent
 after human approval. `runkit` treats `ApprovalCheckpoint.Ciphertext` as opaque:
 the host encrypts before storing, decrypts only after a successful lease, and
