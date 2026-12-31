@@ -126,9 +126,14 @@ Reasoning models return their thinking apart from the answer:
 moves a leading `<think>...</think>` block, or reasoning ended by a lone
 `</think>` because the chat template opened the block, out of the content, as
 Qwen3 and DeepSeek-R1 write it when served without a reasoning parser
-(`Config.KeepThinkTags` turns that off). Streaming delivers reasoning in
-`ChatDelta.Reasoning`, never in `Content`, even when a tag is split across
-chunks. `Usage.ReasoningTokens` reports reasoning tokens when the server does.
+(`Config.KeepThinkTags` turns that off). For a template that opens the
+reasoning block in the prompt, use `client = client.WithPreopenedThink()`.
+It sends content to `ChatDelta.Reasoning` until the closing tag, including
+when that tag crosses chunks. A missing closing tag keeps all text in
+reasoning. Dedicated reasoning fields take precedence. In default mode a
+lone closing tag in a later chunk cannot retract text already sent to the
+consumer. If reasoning must stay private, confirm the template or display
+only the final answer. `Usage.ReasoningTokens` reports the server's count.
 
 In a run, reasoning is kept on the assistant message (`Message.Reasoning`)
 and on the result (`RunResult.Reasoning`), and is never part of

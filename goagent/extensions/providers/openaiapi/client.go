@@ -46,10 +46,11 @@ type Limits struct {
 }
 
 type Client struct {
-	config   Config
-	http     *http.Client
-	endpoint string
-	limits   Limits
+	config         Config
+	http           *http.Client
+	endpoint       string
+	limits         Limits
+	preopenedThink bool
 }
 
 func New(config Config) (*Client, error) {
@@ -86,6 +87,17 @@ func New(config Config) (*Client, error) {
 		return nil
 	}
 	return &Client{config: config, http: &clientCopy, endpoint: endpoint, limits: limits}, nil
+}
+
+// WithPreopenedThink returns a copy for templates that open <think> in the
+// prompt. Content starts as reasoning until </think>, even across chunks.
+// Without the closing tag all content is reasoning. Dedicated reasoning
+// fields and Config.KeepThinkTags take precedence. Use the returned client
+// for both Chat and ChatStream.
+func (c *Client) WithPreopenedThink() *Client {
+	clone := *c
+	clone.preopenedThink = true
+	return &clone
 }
 
 func (c *Client) Chat(ctx context.Context, req ports.ChatRequest) (*ports.ChatResponse, error) {
@@ -143,16 +155,19 @@ func (c *Client) parseChatResponse(data []byte) (*ports.ChatResponse, error) {
 		return nil, newProviderError("invalid_response", true, ErrInvalidResponse)
 	}
 	message := decoded.Choices[0].Message
-	return c.chatResponse(message.Content, message.reasoning(), message.ToolCalls, *decoded.Usage)
-}
-
-// chatResponse builds a response. Reasoning from a dedicated field is kept;
-// without one, a <think> block in the content becomes the reasoning unless
-// KeepThinkTags is set.
-func (c *Client) chatResponse(content, reasoning string, calls []chatToolCall, usage chatUsage) (*ports.ChatResponse, error) {
+	content, reasoning := message.Content, message.reasoning()
 	if reasoning == "" && !c.config.KeepThinkTags {
+		if c.preopenedThink {
+			content = "<think>" + content
+		}
 		reasoning, content = ports.SplitThinkTags(content)
 	}
+	return chatResponse(content, reasoning, message.ToolCalls, *decoded.Usage)
+}
+
+// chatResponse receives already separated content and reasoning. Parsing
+// tags again could strip a literal block after an empty reasoning block.
+func chatResponse(content, reasoning string, calls []chatToolCall, usage chatUsage) (*ports.ChatResponse, error) {
 	result := &ports.ChatResponse{Content: content, Reasoning: reasoning}
 	for _, call := range calls {
 		if call.ID == "" || call.Function.Name == "" {
