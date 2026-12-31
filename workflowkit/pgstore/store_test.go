@@ -10,6 +10,8 @@ import (
 
 	"github.com/eruca/goagents/workflowkit"
 	"github.com/eruca/goagents/workflowkit/storetest"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
 )
 
 func newConformanceStore(t *testing.T) workflowkit.Store {
@@ -24,6 +26,42 @@ func TestQueueRecoveryStoreConformance(t *testing.T) {
 func TestWorkflowQueryStoreConformance(t *testing.T) {
 	postgresDSN(t)
 	storetest.RunWorkflowQueryStoreConformance(t, newConformanceStore)
+}
+
+type queryCounter struct{ queries int }
+
+func (c *queryCounter) TraceQueryStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceQueryStartData) context.Context {
+	c.queries++
+	return ctx
+}
+
+func (*queryCounter) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestListWorkflowsBatchesStepRecords(t *testing.T) {
+	config, err := pgx.ParseConfig(isolatedSchemaDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	counter := &queryCounter{}
+	config.Tracer = counter
+	db := stdlib.OpenDB(*config)
+	t.Cleanup(func() { _ = db.Close() })
+	store := openStoreDB(t, db)
+	for i := range 10 {
+		if err := store.Save(t.Context(), workflowkit.WorkflowRun{
+			ID: fmt.Sprint(i), Status: workflowkit.StatusPending,
+			StepRecords: []workflowkit.StepRecord{{Name: "effect"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, limit := range []int{1, 10} {
+		counter.queries = 0
+		runs, err := store.ListWorkflows(t.Context(), workflowkit.WorkflowQuery{Limit: limit})
+		if err != nil || len(runs) != limit || counter.queries > 2 {
+			t.Fatalf("limit %d: %d runs in %d queries, %v", limit, len(runs), counter.queries, err)
+		}
+	}
 }
 
 func TestOpenRequiresDSNAndDB(t *testing.T) {

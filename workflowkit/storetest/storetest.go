@@ -406,6 +406,42 @@ func RunWorkflowQueryStoreConformance(t *testing.T, newStore NewStore) {
 	t.Helper()
 	RunStoreConformance(t, newStore)
 
+	t.Run("list groups ordered step records after metadata filtering", func(t *testing.T) {
+		store := workflowQueryStore(t, newStore)
+		ctx := t.Context()
+		base := time.Date(2026, 5, 9, 12, 0, 0, 0, time.UTC)
+		for i, id := range []string{"a", "c", "empty", "b", "skip"} {
+			run := workflowkit.WorkflowRun{ID: id, CreatedAt: base.Add(time.Duration(i) * time.Minute),
+				Status: workflowkit.StatusPending, Metadata: map[string]any{"selected": id != "skip"}}
+			if id != "empty" {
+				run.StepRecords = []workflowkit.StepRecord{{Name: id, Attempt: 1}, {Name: id, Attempt: 2}}
+			}
+			if err := store.Save(ctx, run); err != nil {
+				t.Fatal(err)
+			}
+		}
+		listed, err := store.ListWorkflows(ctx, workflowkit.WorkflowQuery{
+			Status: workflowkit.StatusPending, Order: workflowkit.WorkflowOrderDesc,
+			MetadataEquals: map[string]string{"selected": "true"}, Limit: 3,
+		})
+		if err != nil || !equalStrings(workflowIDs(listed), []string{"b", "empty", "c"}) {
+			t.Fatalf("filtered page: %v, %v", workflowIDs(listed), err)
+		}
+		if listed[1].StepRecords != nil {
+			t.Fatalf("empty run records: %+v", listed[1].StepRecords)
+		}
+		for _, run := range []workflowkit.WorkflowRun{listed[0], listed[2]} {
+			if len(run.StepRecords) != 2 {
+				t.Fatalf("run %s records: %+v", run.ID, run.StepRecords)
+			}
+			for i, record := range run.StepRecords {
+				if record.Name != run.ID || record.Attempt != i+1 {
+					t.Fatalf("run %s record %d: %+v", run.ID, i, record)
+				}
+			}
+		}
+	})
+
 	t.Run("list workflows matches numeric metadata as written", func(t *testing.T) {
 		store := workflowQueryStore(t, newStore)
 		if err := store.Save(context.Background(), workflowkit.WorkflowRun{ID: "wf-number", Status: workflowkit.StatusPending, Metadata: map[string]any{"tenant": 1234567}}); err != nil {

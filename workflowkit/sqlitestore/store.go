@@ -289,7 +289,12 @@ func (s *Store) ListWorkflows(ctx context.Context, query workflowkit.WorkflowQue
 	if query.Status != "" {
 		where, args = "WHERE status = ?", append(args, string(query.Status))
 	}
-	rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`SELECT `+runColumns+` FROM workflow_runs %s ORDER BY created_at %s, id %s`, where, order, order), args...)
+	statement := fmt.Sprintf(`SELECT `+runColumns+` FROM workflow_runs %s ORDER BY created_at %s, id %s`, where, order, order)
+	if query.Limit > 0 && len(query.MetadataEquals) == 0 {
+		statement += " LIMIT ?"
+		args = append(args, query.Limit)
+	}
+	rows, err := s.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -316,12 +321,46 @@ func (s *Store) ListWorkflows(ctx context.Context, query workflowkit.WorkflowQue
 	if err := rows.Close(); err != nil {
 		return nil, err
 	}
-	for i := range runs {
-		if err := loadStepRecords(ctx, s.db, &runs[i]); err != nil {
-			return nil, err
-		}
+	if err := loadListedStepRecords(ctx, s.db, runs); err != nil {
+		return nil, err
 	}
 	return runs, nil
+}
+
+func loadListedStepRecords(ctx context.Context, db runQueryExecer, runs []workflowkit.WorkflowRun) error {
+	if len(runs) == 0 {
+		return nil
+	}
+	ids := make([]string, len(runs))
+	byID := make(map[string]*workflowkit.WorkflowRun, len(runs))
+	for i := range runs {
+		ids[i] = runs[i].ID
+		byID[ids[i]] = &runs[i]
+	}
+	// One JSON array keeps even an unlimited list below SQLite's bind limit.
+	keys, err := marshalJSON(ids)
+	if err != nil {
+		return err
+	}
+	rows, err := db.QueryContext(ctx, `SELECT run_id, record_json FROM workflow_step_records
+WHERE run_id IN (SELECT value FROM json_each(?)) ORDER BY run_id, seq`, keys)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, data string
+		if err := rows.Scan(&id, &data); err != nil {
+			return err
+		}
+		var record workflowkit.StepRecord
+		if err := unmarshalJSON(data, &record); err != nil {
+			return fmt.Errorf("workflow run %s: %w", id, err)
+		}
+		run := byID[id]
+		run.StepRecords = append(run.StepRecords, record)
+	}
+	return rows.Err()
 }
 
 func workflowMetadataMatches(run workflowkit.WorkflowRun, equals map[string]string) bool {
