@@ -5,6 +5,32 @@
 
 ## Unreleased
 
+### v0.9.0 稳定性候选
+
+两个使用方继续锁定已验证的依赖。GoCMS 需要 `v0.8.1-0.20261122100148-218c6fc8a742`
+提供的推理与溢出接口，NInfer 使用 `v0.8.0`。在候选源码根目录执行下列命令，
+会逐一核对实际解析的版本，用临时模块文件对比锁定版和候选版。
+
+```sh
+bash scripts/verify-supported-consumers.sh /path/to/gocms /path/to/ninfer-4090
+```
+
+- **工作流**。外部 ID 的同步创建用 `RunNew`，排队创建用 `CreateStore.Create`。
+  同 ID 返回冲突。`Run` 恢复时使用存储中的最新输入、进度和重试时间。
+  步骤名必须非空且唯一。旧记录显示步骤成功、完成列表却缺失时先核对回执，
+  不要直接重放。租约实现和审批条件见 [workflowkit](../workflowkit/README.md)。
+- **示例 Host**。每次工具审批都应回传响应的 `agent_approval.checkpoint_id`。
+  首次暂停保留旧请求兼容，后续暂停强制匹配。已完成 agent 步骤却缺少最终
+  审批绑定的历史失败任务，重排队返回 `409`。升级前让原构建处理完待批和
+  租用中的记录。回退时也按写入版本分开消费，保留已有备份与审计记录。
+- **Agent**。同批非空工具 ID 重复会整批失败。模型返回空响应会报错。
+  对外接口只转发允许的字段，避免整对象传出 `RunResult.Messages` 和
+  `Reasoning`。Go 结构体请使用具名字段，尤其是新增可选位置字段的
+  `contextkit.Collapse`。旧读者无法根据新位置恢复跨保留消息的折叠。
+- **检索与包体**。PostgreSQL 对单词项的全文检索按等价排序截取结果，
+  多词评分和数据库结构不变。示例程序请使用
+  `go build -o dist/host-api ./examples/host-api`，源码包排除根目录二进制。
+
 ### 行为变化
 
 - **memorykit 全文召回改用 BM25 排名。** 以前按命中的查询词个数排序，
@@ -19,13 +45,16 @@
   `ChatResponse.Reasoning`，`Content` 只剩回答；`reasoning_content` /
   `reasoning` 字段同样进 `Reasoning`。`RunResult.Content` 和会话记忆因此不再
   含思考。需要旧行为时设 `openaiapi.Config.KeepThinkTags`。思考默认不回传给
-  模型（`WithReasoningReplay`）。
+  模型（`WithReasoningReplay`）。模板已打开推理段时请用 `client.WithPreopenedThink()`，
+  以便流式分片从第一段起就按推理处理。默认模式无法撤回已发出的增量正文。
 - **contextkit 的窗口与预算语义变化。**
   - `window.New` 不再读取 `CONTEXT_DEEP_COMPRESSION`；空 `Profile` 即
     standard。要沿用旧行为，传 `Profile: contextkit.ProfileFromEnv()`。
   - 摘要计入预算，`Result.OverBudget` 反映含摘要在内的整个投影。配了
     `Summarizer` 时默认为摘要预留每项预算的 1/5（`Config.SummaryReserve`），
-    超出部分截断；同样的预算下保留的消息可能比以前少。
+    超出部分截断。仅限制 token 且计数器对无 ID 的非空系统占位消息计费为零时，
+    跳过默认预留和默认减半压缩，以保留 NInfer 按消息 ID 计费的窗口。
+    显式的 `SummaryReserve` 和 `CompactTarget` 仍生效。
   - 最后一轮里每条 assistant 消息也可作为窗口起点（工具回复始终跟着它的
     调用），并固定保留这一轮的用户消息；单次 agent run 内的工具步骤因此可以
     被压缩。

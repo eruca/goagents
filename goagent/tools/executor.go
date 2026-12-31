@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"reflect"
 	"sync"
 
 	"github.com/eruca/goagents/goagent/ports"
+	"github.com/eruca/goagents/internal/metacopy"
 )
 
 type Executor struct {
@@ -29,6 +29,9 @@ func NewExecutor(registry interface {
 // a write must not follow a step the model never saw fail. On error it
 // returns the executions that completed, in call order, with the error.
 func (e *Executor) Execute(ctx context.Context, calls []Call, env Env) ([]Execution, error) {
+	if err := ValidateCallIDs(calls); err != nil {
+		return nil, err
+	}
 	results := make([]Execution, len(calls))
 	errs := make([]error, len(calls))
 	resolved := make([]Tool, len(calls))
@@ -73,13 +76,13 @@ func completedExecutions(results []Execution) []Execution {
 func executeParallel(ctx context.Context, calls []Call, resolved []Tool, env Env, results []Execution, errs []error, offset int) {
 	// Each parallel call writes to its own metadata copy; the writes are merged
 	// back afterwards so tools can still report through Env.Metadata.
-	original := maps.Clone(env.Metadata)
+	original := metacopy.Clone(env.Metadata)
 	copies := make([]map[string]any, len(calls))
 	var wg sync.WaitGroup
 	for i, call := range calls {
 		tool := resolved[i]
 		callEnv := env
-		callEnv.Metadata = maps.Clone(env.Metadata)
+		callEnv.Metadata = metacopy.Clone(env.Metadata)
 		copies[i] = callEnv.Metadata
 		wg.Add(1)
 		go func(i int, call Call, tool Tool) {
@@ -126,7 +129,7 @@ func executeOne(ctx context.Context, call Call, tool Tool, env Env, results []Ex
 }
 
 func runTool(ctx context.Context, tool Tool, call Call, env Env) (result *Result, err error) {
-	toolCtx, cancel := toolContext(ctx, tool)
+	toolCtx, cancel := toolContext(context.WithValue(ctx, callIDKey{}, call.ID), tool)
 	defer cancel()
 	defer func() {
 		if recovered := recover(); recovered != nil {

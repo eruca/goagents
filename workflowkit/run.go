@@ -1,6 +1,10 @@
 package workflowkit
 
-import "time"
+import (
+	"time"
+
+	"github.com/eruca/goagents/internal/metacopy"
+)
 
 type Status string
 
@@ -100,9 +104,5 @@ func cloneMetadata(metadata map[string]any) map[string]any {
 	if len(metadata) == 0 {
 		return nil
 	}
-	copied := make(map[string]any, len(metadata))
-	for key, value := range metadata {
-		copied[key] = value
-	}
-	return copied
+	return metacopy.Clone(metadata)
 }

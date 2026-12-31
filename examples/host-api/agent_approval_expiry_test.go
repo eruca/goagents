@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -54,6 +55,9 @@ func TestHostAPIAgentApprovalExpiryFailsWorkflowAndRun(t *testing.T) {
 	}
 	if _, err := server.artifacts.Get(t.Context(), "artifact:"+created.ID+":review-action"); !errors.Is(err, artifactkit.ErrArtifactNotFound) {
 		t.Fatalf("review action exists after expiry: %v", err)
+	}
+	if rr := workflowRequestForTest(t, server.Handler(), http.MethodPost, "/workflows/"+created.ID+"/requeue", nil); rr.Code != http.StatusConflict {
+		t.Fatalf("requeue without final approval returned %d, want conflict", rr.Code)
 	}
 }
 

@@ -50,6 +50,27 @@ github.com/eruca/goagents/workflowkit does not import github.com/eruca/goagents/
 It intentionally does not provide DAG execution, distributed worker loops, cron,
 durable databases, UI, or multi-agent team orchestration.
 
+## Creation, restart and approval
+
+Use `Executor.RunNew` for a caller-chosen ID. It requires `CreateStore`,
+returns `ErrCreateStoreRequired` for an upsert-only store and rejects an
+existing ID with `ErrRunExists` before running any step. `Run` also accepts
+an existing pending workflow. It uses the stored input, completed steps,
+retry budget and schedule, even if the caller holds an older snapshot.
+For a missing ID, `Run` retains its `Save` fallback on custom stores without
+`CreateStore`. Do not use that fallback to arbitrate concurrent creation.
+
+Use distinct, stable, nonblank step names. Invalid definitions return
+`ErrInvalidStep` before execution. A successful record, result, completed
+step and new status commit together. For an external write, reuse one
+business operation ID across retries and reconcile its receipt before
+replaying an interrupted attempt. A store transaction cannot cover that write.
+
+Use `ApproveOutput` to check both the reviewed output reference and the
+pending `ApprovalRef` in the same transaction. An output mismatch returns
+`ErrApprovalMismatch` and leaves the pause intact. `Approve` remains available
+when the host only needs to bind the approval request.
+
 ## Basic Workflow
 
 ```go
@@ -251,7 +272,12 @@ cancelling a run resets `StepRetries` and `NextAttemptAt`.
 recover stuck workers, or define multi-worker scheduling policy. Those remain
 host-owned execution concerns.
 
-After claiming, hosts can pass the returned pending run to `Executor.Run`.
+Pass the exact claimed run to `Executor.Run`. The executor checks the
+owner, expiry and `UpdatedAt` revision at start and each progress write.
+Custom queue stores must advance this revision on every claim and state
+write, preserving it for `ExtendLease`. The heartbeat and release APIs
+identify a claim by run ID and worker ID. Give concurrent workers distinct
+IDs and finish outstanding heartbeats and releases before reusing an ID.
 
 ## Workflow Query
 

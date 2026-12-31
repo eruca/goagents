@@ -65,8 +65,8 @@ paths:
     post:
       tags:
         - workflows
-      summary: Create a synchronous workflow
-      description: Creates a workflow and runs it until it waits for approval.
+      summary: Create or enqueue a workflow
+      description: Creates a workflow atomically. Both modes reject an existing ID.
       operationId: createWorkflow
       requestBody:
         required: true
@@ -91,12 +91,14 @@ paths:
                     needs_reasoning: true
       responses:
         '202':
-          description: Workflow created and waiting for approval.
+          description: Workflow accepted for queueing or waiting for approval.
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/WorkflowResponse'
         '400':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
           $ref: '#/components/responses/ErrorResponse'
         '503':
           $ref: '#/components/responses/HostDrainingResponse'
@@ -166,6 +168,8 @@ paths:
           $ref: '#/components/responses/ErrorResponse'
         '404':
           $ref: '#/components/responses/ErrorResponse'
+        '409':
+          $ref: '#/components/responses/ErrorResponse'
   /workflows/{id}/approve:
     post:
       tags:
@@ -198,6 +202,8 @@ paths:
         '401':
           $ref: '#/components/responses/ErrorResponse'
         '404':
+          $ref: '#/components/responses/ErrorResponse'
+        '409':
           $ref: '#/components/responses/ErrorResponse'
         '503':
           $ref: '#/components/responses/HostDrainingResponse'
@@ -245,7 +251,7 @@ paths:
         '404':
           $ref: '#/components/responses/ErrorResponse'
         '409':
-          description: The same agent approval checkpoint is already being processed by another request.
+          description: The checkpoint is busy, stale or missing on a subsequent pause.
           content:
             application/json:
               schema:
@@ -1045,6 +1051,9 @@ components:
       required:
         - resolutions
       properties:
+        checkpoint_id:
+          type: string
+          description: Echo the current agent_approval.checkpoint_id. Required after the first tool pause.
         resolutions:
           type: array
           minItems: 1

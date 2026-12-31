@@ -608,3 +608,60 @@ func TestExecutorReportsRunDeadlineAsRunDeadline(t *testing.T) {
 		t.Fatalf("err = %v, want the run's deadline, not ErrToolTimeout", err)
 	}
 }
+
+func TestExecutorRejectsDuplicateIDsBeforeSideEffects(t *testing.T) {
+	registry := NewRegistry()
+	n := 0
+	registry.Register(testTool{spec: Spec{Name: "change", Permission: policy.PermissionWrite}, run: func(context.Context, json.RawMessage, Env) (*Result, error) {
+		n++
+		return &Result{}, nil
+	}})
+	_, err := NewExecutor(registry).Execute(t.Context(), []Call{{Name: "change", ID: "a"}, {Name: "change", ID: "a"}}, Env{})
+	if !errors.Is(err, ErrDuplicateToolCallID) || n != 0 {
+		t.Fatalf("runs=%d, error=%v", n, err)
+	}
+}
+
+func TestParallelToolsIsolateNestedMetadata(t *testing.T) {
+	registry := NewRegistry()
+	wrote := make(chan struct{})
+	registry.Register(testTool{spec: Spec{Name: "first", Permission: policy.PermissionRead}, run: func(_ context.Context, _ json.RawMessage, env Env) (*Result, error) {
+		env.Metadata["items"].([]string)[0] = "modified"
+		close(wrote)
+		return &Result{}, nil
+	}})
+	registry.Register(testTool{spec: Spec{Name: "second", Permission: policy.PermissionRead}, run: func(ctx context.Context, _ json.RawMessage, env Env) (*Result, error) {
+		select {
+		case <-wrote:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		return &Result{ForLLM: env.Metadata["items"].([]string)[0]}, nil
+	}})
+	original := []string{"old"}
+	env := Env{Metadata: map[string]any{"items": original}}
+	res, err := NewExecutor(registry).Execute(t.Context(), []Call{{Name: "first"}, {Name: "second"}}, env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res[1].Result.ForLLM != "old" || original[0] != "old" || env.Metadata["items"].([]string)[0] != "modified" {
+		t.Fatalf("second saw %q, original=%v, merged=%v", res[1].Result.ForLLM, original, env.Metadata)
+	}
+}
+
+func TestCallIDFollowsEachToolInvocation(t *testing.T) {
+	registry := NewRegistry()
+	registry.Register(testTool{spec: Spec{Name: "read", Permission: policy.PermissionRead}, run: func(ctx context.Context, _ json.RawMessage, _ Env) (*Result, error) {
+		return &Result{ForLLM: CallIDFromContext(ctx)}, nil
+	}})
+	calls := []Call{{ID: "first", Name: "read"}, {Name: "read"}, {ID: "third", Name: "read"}}
+	executions, err := NewExecutor(registry).Execute(t.Context(), calls, Env{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, c := range calls {
+		if got := executions[i].Result.ForLLM; got != c.ID {
+			t.Fatalf("call %d: got %q, want %q", i, got, c.ID)
+		}
+	}
+}

@@ -3,6 +3,7 @@ package agentadapter
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -428,5 +429,62 @@ func TestReplayedReasoningSurvivesCompressionAndCounts(t *testing.T) {
 	}
 	if ToContextKit([]agentcore.Message{{Role: "assistant", Reasoning: "abc"}})[0].CharLen() != 3 {
 		t.Fatal("reasoning not counted")
+	}
+}
+
+type recoveringOffload struct{ calls int }
+
+func (o *recoveringOffload) Offload(context.Context, contextkit.Message) (string, error) {
+	o.calls++
+	if o.calls == 1 {
+		return "", errors.New("archive unavailable")
+	}
+	return "ctx:saved", nil
+}
+
+func TestProjectorRetriesFailedOffloadAndReportsOnlyCurrentFailures(t *testing.T) {
+	next := &recordingNext{}
+	archive := &recoveringOffload{}
+	projector, err := NewProjector(Config{
+		Compressor: window.New(window.Config{MaxToolChars: 50, Offload: archive}),
+		Next:       next,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := agentcore.ContextProjectionRequest{
+		Messages: []agentcore.Message{
+			{Role: "assistant", ToolCalls: []ports.ToolCall{{ID: "c", Name: "read"}}},
+			{Role: "tool", ToolCallID: "c", Content: strings.Repeat("x", 500)},
+		},
+		Metadata: map[string]any{"contextkit.offload_failures": 9},
+	}
+	for _, failures := range []int{1, 0} {
+		got, err := projector.Project(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, metadata := range []map[string]any{got.Metadata, next.got.Metadata} {
+			count, ok := metadata["contextkit.offload_failures"].(int)
+			if count != failures || ok != (failures > 0) {
+				t.Fatalf("failures=%d, metadata=%v", failures, metadata)
+			}
+		}
+		req.Metadata = got.Metadata
+	}
+	if archive.calls != 2 || !strings.Contains(next.got.Messages[1].Content, "ref=ctx:saved") {
+		t.Fatalf("failed projection reused, calls=%d metadata=%v", archive.calls, next.got.Metadata)
+	}
+}
+
+func TestToolNamesUseThePrecedingCallWhenIDsRecur(t *testing.T) {
+	messages := ToContextKit([]agentcore.Message{
+		{Role: "assistant", ToolCalls: []ports.ToolCall{{ID: "1", Name: "search"}}},
+		{Role: "tool", ToolCallID: "1"},
+		{Role: "assistant", ToolCalls: []ports.ToolCall{{ID: "1", Name: ContextReadTool}}},
+		{Role: "tool", ToolCallID: "1"},
+	})
+	if messages[1].ToolName != "search" || messages[1].Metadata[window.ReadBackKey] != nil || messages[3].ToolName != ContextReadTool || messages[3].Metadata[window.ReadBackKey] != true {
+		t.Fatalf("tool replies attributed to the wrong call: %+v", messages)
 	}
 }

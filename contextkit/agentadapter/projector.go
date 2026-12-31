@@ -67,6 +67,8 @@ type Config struct {
 	// runs with that archive scope (contextkit.WithArchiveScope), so an
 	// Archive set as the compressor's Offload keeps each conversation's
 	// removed content apart. Use the same function for ContextTools.
+	// A non-empty scope also shares learned overflow limits, so include
+	// tenant, conversation and model window in its identity.
 	Scope func(metadata map[string]any) string
 	// Notes, when set with Scope, pins the conversation's notes to the top
 	// of every projection as a system message, counted against the budget
@@ -108,8 +110,8 @@ func NewProjector(cfg Config) (*Projector, error) {
 //
 // When the request reports a context overflow (agentcore.ContextOverflow),
 // the projector compresses to 70% of the rejected request's characters and
-// keeps that as a character limit for the conversation (by Scope), so later
-// calls stay under it instead of overflowing again.
+// remembers the limit only for a non-empty Scope. Without one, the limit
+// applies to this retry alone.
 func (p *Projector) Project(ctx context.Context, req agentcore.ContextProjectionRequest) (*agentcore.ContextProjectionResult, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -125,14 +127,25 @@ func (p *Projector) Project(ctx context.Context, req agentcore.ContextProjection
 		ctx = contextkit.WithArchiveScope(ctx, scope)
 	}
 	if req.Overflow != nil && req.Overflow.RejectedChars > 0 {
-		p.learnLimit(scope, int(float64(req.Overflow.RejectedChars)*overflowShrink))
+		limit := max(1, int(float64(req.Overflow.RejectedChars)*overflowShrink))
+		budget.MaxChars = p.learnLimit(scope, limit)
+	} else if scope != "" {
+		budget.MaxChars = p.limit(scope)
 	}
-	if limit := p.limit(scope); limit > 0 && (budget.MaxChars == 0 || limit < budget.MaxChars) {
-		// The request budget replaces the compressor's own, so a learned
-		// limit keeps only the agent's token budget beside it.
-		budget.MaxChars = limit
+	// A request budget replaces the compressor's whole budget. Retain
+	// stricter limits when the compressor exposes them.
+	if budget.MaxChars > 0 {
+		if source, ok := p.cfg.Compressor.(interface{ Budget() contextkit.Budget }); ok {
+			configured := source.Budget()
+			if configured.MaxChars > 0 {
+				budget.MaxChars = min(budget.MaxChars, configured.MaxChars)
+			}
+			if configured.MaxTokens > 0 && (budget.MaxTokens == 0 || configured.MaxTokens < budget.MaxTokens) {
+				budget.MaxTokens = configured.MaxTokens
+			}
+		}
 	}
-	prefixes := prefixHashes(budget, scope+"\x00"+req.SystemPrompt, messages)
+	prefixes := prefixHashes(budget, scope, req.SystemPrompt, messages)
 
 	input, reused := messages, 0
 	if cached, length := p.lookup(prefixes); length > 0 {
@@ -155,10 +168,13 @@ func (p *Projector) Project(ctx context.Context, req agentcore.ContextProjection
 		}
 		input = append([]contextkit.Message{prompt}, input...)
 	}
+	metadata := cloneMetadata(req.Metadata)
+	delete(metadata, "contextkit.overflow_limit")
+	delete(metadata, "contextkit.offload_failures")
 	result, err := p.cfg.Compressor.Compress(ctx, contextkit.Request{
 		Messages: input,
 		Budget:   budget,
-		Metadata: cloneMetadata(req.Metadata),
+		Metadata: cloneMetadata(metadata),
 	})
 	if err != nil {
 		return nil, err
@@ -167,19 +183,26 @@ func (p *Projector) Project(ctx context.Context, req agentcore.ContextProjection
 		return nil, errors.New("contextkit/agentadapter: compressor returned no result")
 	}
 	result.Messages = without(result.Messages, systemPromptKey)
-	p.store(prefixes[len(messages)], without(result.Messages, notesKey))
+	offloadFailures, _ := result.Metadata["contextkit.offload_failures"].(int)
+	// A shortened projection without its archive reference would prevent
+	// the next request from retrying the original message.
+	if offloadFailures == 0 {
+		p.store(prefixes[len(messages)], without(result.Messages, notesKey))
+	}
 	if p.cfg.OnCompress != nil {
 		p.cfg.OnCompress(ctx, result)
 	}
 
-	metadata := cloneMetadata(req.Metadata)
 	if metadata == nil {
 		metadata = map[string]any{}
 	}
 	metadata["contextkit.dropped"] = result.Dropped
 	metadata["contextkit.over_budget"] = result.OverBudget
 	metadata["contextkit.reused_messages"] = reused
-	if budget.MaxChars > 0 && p.limit(scope) == budget.MaxChars {
+	if offloadFailures > 0 {
+		metadata["contextkit.offload_failures"] = offloadFailures
+	}
+	if budget.MaxChars > 0 {
 		metadata["contextkit.overflow_limit"] = budget.MaxChars
 	}
 	projected := FromContextKit(result.Messages)
@@ -204,16 +227,16 @@ func (p *Projector) Project(ctx context.Context, req agentcore.ContextProjection
 	return &agentcore.ContextProjectionResult{Messages: next.Messages, Metadata: merged}, nil
 }
 
-// learnLimit lowers the scope's learned character limit to limit.
-func (p *Projector) learnLimit(scope string, limit int) {
-	if limit <= 0 {
-		return
+// learnLimit returns the effective retry limit. Empty scopes are never shared.
+func (p *Projector) learnLimit(scope string, limit int) int {
+	if scope == "" || limit <= 0 {
+		return limit
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	current, known := p.limits[scope]
 	if known && current <= limit {
-		return
+		return current
 	}
 	if !known {
 		p.limitOrder = append(p.limitOrder, scope)
@@ -223,6 +246,7 @@ func (p *Projector) learnLimit(scope string, limit int) {
 		}
 	}
 	p.limits[scope] = limit
+	return limit
 }
 
 func (p *Projector) limit(scope string) int {
@@ -272,12 +296,13 @@ func without(messages []contextkit.Message, key string) []contextkit.Message {
 }
 
 // prefixHashes returns, for each n from 0 to len(messages), a hash of the
-// budget, the system prompt, and the first n messages.
-func prefixHashes(budget contextkit.Budget, systemPrompt string, messages []contextkit.Message) [][sha256.Size]byte {
+// budget, scope, system prompt, and the first n messages.
+func prefixHashes(budget contextkit.Budget, scope, systemPrompt string, messages []contextkit.Message) [][sha256.Size]byte {
 	hashes := make([][sha256.Size]byte, len(messages)+1)
 	seed := sha256.New()
 	writeInt(seed, budget.MaxChars)
 	writeInt(seed, budget.MaxTokens)
+	writeString(seed, scope)
 	writeString(seed, systemPrompt)
 	copy(hashes[0][:], seed.Sum(nil))
 	for index, msg := range messages {
@@ -315,13 +340,6 @@ func writeString(h hashWriter, value string) {
 // calls and naming each tool reply after the call it answers.
 func ToContextKit(messages []agentcore.Message) []contextkit.Message {
 	toolNames := map[string]string{}
-	for _, msg := range messages {
-		for _, call := range msg.ToolCalls {
-			if call.ID != "" {
-				toolNames[call.ID] = call.Name
-			}
-		}
-	}
 	out := make([]contextkit.Message, 0, len(messages))
 	for _, msg := range messages {
 		converted := contextkit.Message{
@@ -337,6 +355,9 @@ func ToContextKit(messages []agentcore.Message) []contextkit.Message {
 			}
 		}
 		for _, call := range msg.ToolCalls {
+			if call.ID != "" {
+				toolNames[call.ID] = call.Name
+			}
 			converted.ToolCalls = append(converted.ToolCalls, contextkit.ToolCall{
 				ID: call.ID, Name: call.Name, Arguments: string(call.Input),
 			})

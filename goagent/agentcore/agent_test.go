@@ -1438,3 +1438,78 @@ func TestAgentAbortsOnEmptyModelResponse(t *testing.T) {
 		t.Fatalf("LLM calls = %d, want 1", len(llm.requests))
 	}
 }
+
+type nilResponseLLM struct{ mockLLM }
+
+func (m *nilResponseLLM) ChatStream(context.Context, ports.ChatRequest, func(ports.ChatDelta) error) (*ports.ChatResponse, error) {
+	return nil, nil
+}
+
+func TestAgentRejectsNilModelResponse(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		model := &nilResponseLLM{mockLLM{responses: []*ports.ChatResponse{nil}}}
+		agent, err := NewAgent(WithLLM(model))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := RunRequest{Input: "hello"}
+		var result *RunResult
+		if streaming {
+			stream := agent.Stream(t.Context(), req)
+			defer stream.DiscardEvents()
+			result, err = stream.Wait()
+		} else {
+			result, err = agent.RunDetailed(t.Context(), req)
+		}
+		if !errors.Is(err, ErrEmptyResponse) || result == nil || result.ExecutionSummary.LLMCalls != 1 {
+			t.Fatalf("streaming=%t: result=%+v, err=%v", streaming, result, err)
+		}
+		if streaming && len(model.requests) != 0 {
+			t.Fatal("streaming run called Chat")
+		}
+	}
+}
+
+func TestAgentValidatesToolCallIDsBeforeExecutingAnyCall(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		ids       []string
+		duplicate bool
+	}{
+		{"duplicate after unique call", []string{"first", "again", "again"}, true},
+		{"same input different IDs", []string{"first", "second"}, false},
+		{"missing IDs", []string{"", ""}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := tools.NewRegistry()
+			writes := 0
+			registry.Register(testAgentTool{
+				spec: tools.Spec{Name: "write", Permission: policy.PermissionWrite},
+				run: func(context.Context, json.RawMessage, tools.Env) (*tools.Result, error) {
+					writes++
+					return &tools.Result{ForLLM: "ok"}, nil
+				},
+			})
+			var calls []ports.ToolCall
+			for _, id := range tc.ids {
+				calls = append(calls, ports.ToolCall{ID: id, Name: "write", Input: json.RawMessage(`{}`)})
+			}
+			model := &mockLLM{responses: []*ports.ChatResponse{{ToolCalls: calls}, {Content: "done"}}}
+			sink := &recordingEventSink{}
+			agent, err := NewAgent(WithLLM(model), WithToolRegistry(registry), WithEventSink(sink))
+			if err != nil {
+				t.Fatal(err)
+			}
+			result, err := agent.RunDetailed(t.Context(), RunRequest{Input: "run", AllowedPermissions: []policy.Permission{policy.PermissionWrite}})
+			if tc.duplicate {
+				if !errors.Is(err, tools.ErrDuplicateToolCallID) || writes != 0 || sink.hasEvent(EventToolStarted, result.RunID) {
+					t.Fatalf("writes=%d, result=%+v, err=%v", writes, result, err)
+				}
+				return
+			}
+			if err != nil || writes != len(tc.ids) {
+				t.Fatalf("writes=%d, err=%v", writes, err)
+			}
+		})
+	}
+}

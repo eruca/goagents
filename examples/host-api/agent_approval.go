@@ -71,7 +71,8 @@ type agentApprovalPendingTool struct {
 }
 
 type agentApprovalRequest struct {
-	Resolutions []agentApprovalResolutionRequest `json:"resolutions"`
+	CheckpointID string                           `json:"checkpoint_id,omitempty"`
+	Resolutions  []agentApprovalResolutionRequest `json:"resolutions"`
 }
 
 // agentApprovalResolutionRequest is intentionally narrower than goagent's
@@ -277,7 +278,7 @@ func rememberCompletedAgentApprovalMetadata(metadata map[string]any, approval ag
 	metadata[agentApprovalCompletedTools] = string(encoded)
 }
 
-func resolutionsMatchCompletedApproval(resolutions []agentcore.ToolApprovalResolution, tools []agentApprovalPendingTool) bool {
+func resolutionsMatchTools(resolutions []agentcore.ToolApprovalResolution, tools []agentApprovalPendingTool) bool {
 	if len(resolutions) != len(tools) || len(tools) == 0 {
 		return false
 	}
@@ -290,7 +291,7 @@ func resolutionsMatchCompletedApproval(resolutions []agentcore.ToolApprovalResol
 	}
 	for _, resolution := range resolutions {
 		tool, ok := expected[resolution.Index]
-		if !ok || !resolution.Allowed || resolution.ToolCallID != tool.ToolCallID || resolution.Tool != tool.Tool {
+		if !ok || resolution.ToolCallID != tool.ToolCallID || resolution.Tool != tool.Tool {
 			return false
 		}
 		delete(expected, resolution.Index)

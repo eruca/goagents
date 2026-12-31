@@ -503,3 +503,18 @@ func TestAgentStreamReturnsPendingApprovalInterruption(t *testing.T) {
 		t.Fatalf("result = %#v, terminal = %#v", result, terminal)
 	}
 }
+
+func TestResumeRejectsDuplicatePendingCallIDsBeforeApproval(t *testing.T) {
+	checkpoint := RunCheckpoint{
+		Version: runCheckpointVersion, RunID: NewRunID().String(), StartedAt: time.Now(),
+		PendingCalls: []ports.ToolCall{{ID: "duplicate", Name: "one"}, {ID: "duplicate", Name: "two"}},
+	}
+	agent, err := NewAgent(WithLLM(&mockLLM{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = agent.Resume(t.Context(), checkpoint, nil)
+	if !errors.Is(err, ErrInvalidRunCheckpoint) || !errors.Is(err, tools.ErrDuplicateToolCallID) {
+		t.Fatalf("err=%v, want invalid checkpoint and duplicate call ID", err)
+	}
+}

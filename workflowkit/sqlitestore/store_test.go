@@ -57,6 +57,38 @@ func TestWorkflowQueryStoreConformance(t *testing.T) {
 	})
 }
 
+func TestListWorkflowsBatchesStepRecords(t *testing.T) {
+	store, err := Open(filepath.Join(t.TempDir(), "list.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	if _, err := store.db.ExecContext(t.Context(), `
+WITH RECURSIVE nums(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM nums WHERE n < 1001)
+INSERT INTO workflow_runs (id, status, created_at, updated_at)
+SELECT printf('run-%d', n), 'succeeded', n, n FROM nums;
+INSERT INTO workflow_step_records (run_id, seq, record_json)
+SELECT id, 0, json_object('Name', id) FROM workflow_runs;`); err != nil {
+		t.Fatal(err)
+	}
+	// With no idle pool, every standalone query closes its connection when
+	// rows are closed. The entire list needs at most two checkouts.
+	store.db.SetMaxIdleConns(0)
+	before := store.db.Stats().MaxIdleClosed
+	runs, err := store.ListWorkflows(t.Context(), workflowkit.WorkflowQuery{})
+	if err != nil || len(runs) != 1001 {
+		t.Fatalf("ListWorkflows: %d runs, %v", len(runs), err)
+	}
+	if checkouts := store.db.Stats().MaxIdleClosed - before; checkouts > 2 {
+		t.Fatalf("ListWorkflows used %d connections", checkouts)
+	}
+	for _, run := range runs {
+		if len(run.StepRecords) != 1 || run.StepRecords[0].Name != run.ID {
+			t.Fatalf("wrong records for %q: %+v", run.ID, run.StepRecords)
+		}
+	}
+}
+
 func TestStorePersistsRunAcrossReopen(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "workflow.db")

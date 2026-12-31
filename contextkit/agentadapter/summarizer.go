@@ -87,7 +87,10 @@ func (s *LLMSummarizer) Summarize(ctx context.Context, req contextkit.SummarizeR
 	if err != nil {
 		return nil, err
 	}
-	summary := strings.TrimSpace(resp.Content)
+	var summary string
+	if resp != nil {
+		summary = strings.TrimSpace(resp.Content)
+	}
 	if summary == "" {
 		return nil, errors.New("contextkit/agentadapter: the summarizer returned no summary")
 	}

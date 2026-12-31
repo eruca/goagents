@@ -112,3 +112,73 @@ func TestLearnedLimitsOnlyGoDownAndAreBounded(t *testing.T) {
 		t.Fatalf("limits = %d, s = %d", len(projector.limits), projector.limit("s"))
 	}
 }
+
+func TestUnscopedOverflowShrinksOnlyTheRejectedRequest(t *testing.T) {
+	for _, scope := range []func(map[string]any) string{nil, sessionScope} {
+		projector, err := NewProjector(Config{
+			Compressor: window.New(window.Config{Budget: contextkit.Budget{MaxChars: 2000}}),
+			Scope:      scope,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		state := agentcore.NewRunState(agentcore.NewRunID(), agentcore.RunRequest{})
+		for range 5 {
+			state.Messages = append(state.Messages,
+				agentcore.Message{Role: "user", Content: strings.Repeat("中🧪", 50)},
+				agentcore.Message{Role: "assistant", Content: strings.Repeat("文A", 50)})
+		}
+		projection := agentcore.ContextProjectionStage{Projector: projector}
+		if _, err := projection.Run(t.Context(), state); err != nil {
+			t.Fatal(err)
+		}
+		llm := &contextWindowLLM{window: 750}
+		think := agentcore.ThinkStage{LLM: llm, Projection: projection}
+		if _, err := think.Run(t.Context(), state); err != nil {
+			t.Fatalf("retry failed: %v, sizes %v", err, llm.sizes)
+		}
+		if len(llm.sizes) != 2 || llm.sizes[0] != 1000 || llm.sizes[1] > 700 || state.ContextProjection.Metadata["contextkit.overflow_limit"] != 700 {
+			t.Fatalf("sizes=%v metadata=%v", llm.sizes, state.ContextProjection.Metadata)
+		}
+		// Reuse the exact prefix and stale metadata, as another caller might.
+		other, err := projector.Project(t.Context(), agentcore.ContextProjectionRequest{
+			Messages: state.Messages, Metadata: state.ContextProjection.Metadata,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if projector.limit("") != 0 || other.Metadata["contextkit.dropped"] != 0 || other.Metadata["contextkit.overflow_limit"] != nil || len(other.Messages) != len(state.Messages) {
+			t.Fatalf("unscoped limit leaked: %+v", other.Metadata)
+		}
+	}
+}
+
+func TestOverflowRetainsStricterConfiguredLimits(t *testing.T) {
+	for _, tc := range []struct{ chars, tokens int }{{200, 1000}, {1000, 200}} {
+		projector, err := NewProjector(Config{
+			Compressor: window.New(window.Config{
+				Budget:      contextkit.Budget{MaxChars: tc.chars, MaxTokens: tc.tokens},
+				CountTokens: func(m contextkit.Message) int { return m.CharLen() },
+			}),
+			UseAgentBudget: true,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		projection, err := projector.Project(t.Context(), agentcore.ContextProjectionRequest{
+			Budget:   agentcore.Budget{MaxInputTokens: 2000},
+			Overflow: &agentcore.ContextOverflow{Attempt: 1, RejectedChars: 1000},
+			Messages: []agentcore.Message{
+				{Role: "user", Content: strings.Repeat("x", 120)},
+				{Role: "assistant", Content: strings.Repeat("y", 120)},
+				{Role: "user", Content: "keep"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if projection.Metadata["contextkit.dropped"] != 2 {
+			t.Fatalf("config=%+v, metadata=%v", tc, projection.Metadata)
+		}
+	}
+}

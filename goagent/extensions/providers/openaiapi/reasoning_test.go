@@ -3,6 +3,7 @@ package openaiapi
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -182,5 +183,129 @@ func TestReasoningEffortIsSentOnlyWhenSet(t *testing.T) {
 		if strings.Contains(string(payload), `"reasoning_effort"`) != (effort != "") {
 			t.Fatalf("effort %q: stream request %s", effort, payload)
 		}
+	}
+}
+
+func TestChatStreamDeliversClosingTagAndEOFDeltas(t *testing.T) {
+	for _, text := range []string{"thought</think>answer", "  </think>\nanswer", "<thi", "   ", "<think>plan</thi", "<think></think><think>quoted</think>"} {
+		t.Run(text, func(t *testing.T) {
+			events := streamEvents(text, len(text))
+			server := sseServer(t, events[:len(events)-1], nil) // clean EOF, no [DONE]
+			client, err := New(Config{BaseURL: server.URL, Model: "m"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer, reasoning string
+			resp, err := client.ChatStream(t.Context(), ports.ChatRequest{}, func(d ports.ChatDelta) error {
+				answer += d.Content
+				reasoning += d.Reasoning
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantReasoning, wantAnswer := ports.SplitThinkTags(text)
+			if answer != wantAnswer || reasoning != wantReasoning || resp.Content != answer || resp.Reasoning != reasoning {
+				t.Fatalf("deltas=%q/%q, response=%q/%q, want=%q/%q", answer, reasoning, resp.Content, resp.Reasoning, wantAnswer, wantReasoning)
+			}
+		})
+	}
+}
+
+func TestChatStreamReturnsErrorFromFinalDelta(t *testing.T) {
+	server := sseServer(t, streamEvents("<thi", 1), nil)
+	client, err := New(Config{BaseURL: server.URL, Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := errors.New("stop")
+	_, err = client.ChatStream(t.Context(), ports.ChatRequest{}, func(d ports.ChatDelta) error {
+		if d.Content != "<thi" {
+			t.Fatalf("final delta=%+v", d)
+		}
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Fatalf("final delta error=%v", err)
+	}
+}
+
+func TestPreopenedThinkStreamsReasoningAcrossEveryChunkSize(t *testing.T) {
+	for _, text := range []string{"plan\n</think>\nanswer", "unfinished</thi", "</think> <think>literal</think>"} {
+		wantReasoning, wantAnswer := ports.SplitThinkTags("<think>" + text)
+		for size := 1; size <= len(text); size++ {
+			server := sseServer(t, streamEvents(text, size), nil)
+			client, err := New(Config{BaseURL: server.URL, Model: "m"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var answer, reasoning strings.Builder
+			resp, err := client.WithPreopenedThink().ChatStream(t.Context(), ports.ChatRequest{}, func(d ports.ChatDelta) error {
+				if d.Content != "" && reasoning.String() != wantReasoning {
+					t.Fatalf("content arrived before reasoning: %+v", d)
+				}
+				answer.WriteString(d.Content)
+				reasoning.WriteString(d.Reasoning)
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if answer.String() != wantAnswer || reasoning.String() != wantReasoning || resp.Content != wantAnswer || resp.Reasoning != wantReasoning {
+				t.Fatalf("%q size=%d: deltas=%q/%q, response=%+v", text, size, answer.String(), reasoning.String(), resp)
+			}
+		}
+	}
+}
+
+func TestPreopenedThinkHandlesJSONAndPreservesOtherModes(t *testing.T) {
+	for _, tc := range []struct {
+		message, answer, reasoning string
+		keep                       bool
+	}{
+		{`{"content":"unfinished"}`, "", "unfinished", false},
+		{`{"content":"plan</think>answer"}`, "plan</think>answer", "", true},
+		{`{"content":"answer","reasoning_content":"plan"}`, "answer", "plan", false},
+	} {
+		server := jsonServer(t, chatJSON(tc.message), nil)
+		client, err := New(Config{BaseURL: server.URL, Model: "m", KeepThinkTags: tc.keep})
+		if err != nil {
+			t.Fatal(err)
+		}
+		preopened := client.WithPreopenedThink()
+		if client.preopenedThink {
+			t.Fatal("WithPreopenedThink modified the original client")
+		}
+		resp, err := preopened.Chat(t.Context(), ports.ChatRequest{})
+		if err != nil || resp.Content != tc.answer || resp.Reasoning != tc.reasoning {
+			t.Fatalf("Chat response=%+v err=%v", resp, err)
+		}
+		var answer, reasoning string
+		streamed, err := preopened.ChatStream(t.Context(), ports.ChatRequest{}, func(delta ports.ChatDelta) error {
+			answer += delta.Content
+			reasoning += delta.Reasoning
+			return nil
+		})
+		if err != nil || streamed.Content != tc.answer || streamed.Reasoning != tc.reasoning || answer != tc.answer || reasoning != tc.reasoning {
+			t.Fatalf("JSON fallback=%+v, deltas=%q/%q, err=%v", streamed, answer, reasoning, err)
+		}
+	}
+}
+
+func TestChatStreamFlushesPrefixWhenReasoningFieldAppears(t *testing.T) {
+	server := sseServer(t, streamEvents("<thi", 1,
+		`{"choices":[{"delta":{"reasoning_content":"plan","content":"nk>literal"}}]}`), nil)
+	client, err := New(Config{BaseURL: server.URL, Model: "m"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var answer, reasoning string
+	resp, err := client.ChatStream(t.Context(), ports.ChatRequest{}, func(delta ports.ChatDelta) error {
+		answer += delta.Content
+		reasoning += delta.Reasoning
+		return nil
+	})
+	if err != nil || answer != "<think>literal" || reasoning != "plan" || resp.Content != answer || resp.Reasoning != reasoning {
+		t.Fatalf("response=%+v, deltas=%q/%q, err=%v", resp, answer, reasoning, err)
 	}
 }

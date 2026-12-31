@@ -82,6 +82,17 @@ func (s *FileStore) Put(ctx context.Context, artifact Artifact) error {
 	return os.Rename(tmp.Name(), path)
 }
 
+// Discard removes a request-unique object that the caller never published.
+func (s *FileStore) Discard(ctx context.Context, ref string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := os.Remove(s.path(ref)); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
+}
+
 func (s *FileStore) Get(ctx context.Context, ref string) (Artifact, error) {
 	if err := ctx.Err(); err != nil {
 		return Artifact{}, err

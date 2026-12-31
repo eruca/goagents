@@ -14,7 +14,8 @@ import (
 // memory does not outrank a short one only because it contains more terms.
 //
 // Stores compute only integers (statistics, weight sums, lengths) and leave
-// scoring, cutoff, and order to RankFullText, so every store ranks alike.
+// scoring, cutoff, and order to RankFullText. A single term reduces to
+// length and the same tie breakers, which PostgreSQL applies directly.
 const (
 	fullTextK1 = 1.2
 	fullTextB  = 0.75

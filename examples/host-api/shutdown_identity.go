@@ -17,13 +17,38 @@ type pendingShutdownIdentity struct {
 }
 
 type pendingShutdownTracker struct {
-	mu       sync.Mutex
-	identity pendingShutdownIdentity
-	present  bool
+	// Immutable after registration. A losing create or approve request must
+	// never clean up another request's successful state transition.
+	inputRef        string
+	workerID        string
+	claimedRunID    string
+	approvalAttempt string
+	runID           string
+	mu              sync.Mutex
+	identity        pendingShutdownIdentity
+	present         bool
 }
 
 func newPendingShutdownTracker() *pendingShutdownTracker {
 	return &pendingShutdownTracker{}
+}
+
+func (t *pendingShutdownTracker) rememberRun(id string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.runID = id
+}
+
+func (t *pendingShutdownTracker) activeRun(fallback string) string {
+	if t == nil {
+		return fallback
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.runID != "" {
+		return t.runID
+	}
+	return fallback
 }
 
 func (t *pendingShutdownTracker) Remember(identity pendingShutdownIdentity) {

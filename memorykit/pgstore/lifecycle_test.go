@@ -3,6 +3,7 @@ package pgstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"testing"
@@ -370,5 +371,50 @@ func cleanupConformanceTenant(t *testing.T, store *Store) {
 	if _, err := store.db.ExecContext(context.Background(),
 		"DELETE FROM memories WHERE tenant_id = $1", conformanceTenantID); err != nil {
 		t.Fatalf("cleanup conformance tenant: %v", err)
+	}
+}
+
+// With one query term all matches have the same weight. The SQL top-k
+// shortcut must honor all of RankFullText's tie breakers, for words and grams.
+func TestSingleTermLimitMatchesFullRanking(t *testing.T) {
+	store := openIsolatedSchemaStore(t)
+	var scope memorykit.Scope
+	var matches []memorykit.FullTextMatch
+	var stats memorykit.FullTextStats
+	var latest time.Time
+	for i, item := range []struct {
+		key, more       string
+		importance, age int
+	}{
+		{"alpha", " extra words", 100, 1},
+		{"beta", "", 50, 1},
+		{"gamma", "", 60, 1},
+		{"delta", "", 60, 2},
+		{"epsilon", "", 60, 2},
+	} {
+		req := lifecycleCreateRequest(fmt.Sprintf("e3000000-0000-4000-8000-%012d", i), memorykit.StatusActive, "governance 规则"+item.more)
+		req.Key, req.Importance = item.key, item.importance
+		req.Now = req.Now.Add(time.Duration(item.age) * time.Minute)
+		row, err := store.Create(t.Context(), req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope, latest = req.Scope, req.Now
+		length := memorykit.FullTextLength(row.Key, row.Content)
+		matches = append(matches, memorykit.FullTextMatch{ID: row.ID, Length: length, WeightSum: 1, Importance: row.Importance, UpdatedAt: row.UpdatedAt})
+		stats.Documents++
+		stats.TotalLength += length
+	}
+	want := memorykit.RankFullText(matches, stats, 4)
+	for _, text := range []string{"governance", "规则"} {
+		result, err := store.SearchCandidates(t.Context(), memorykit.CandidateQuery{Scope: scope, Now: latest, Text: text, FullTextLimit: 4})
+		if err != nil || len(result.FullText) != 4 {
+			t.Fatalf("%q: results %d, %v", text, len(result.FullText), err)
+		}
+		for i, m := range result.FullText {
+			if m.Memory.ID != matches[want[i]].ID || m.Rank != i+1 || len(m.Sources) != 1 {
+				t.Fatalf("%q position %d: got %+v, want %s", text, i, m, matches[want[i]].ID)
+			}
+		}
 	}
 }

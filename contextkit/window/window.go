@@ -57,7 +57,9 @@ type Config struct {
 	// SummaryReserve is the part of the budget kept for the summary: the
 	// window fills the rest, and a Summarizer's summary is truncated to fit
 	// it. With a Summarizer and no reserve, a fifth of each budget limit is
-	// reserved. Without a Summarizer and no reserve, the window leaves room
+	// reserved. A token-only budget that does not charge generated summaries
+	// has no implicit reserve or compaction target. Without a Summarizer and
+	// no reserve, the window leaves room
 	// for the placeholder summary it will write.
 	SummaryReserve contextkit.Budget
 
@@ -69,10 +71,10 @@ type Config struct {
 	// their content when older ones are cleared: zero means 3, and a
 	// negative value never clears tool results.
 	KeepRecentToolResults int
-	// Offload, when set, keeps the full content of each tool result that is
-	// truncated to MaxToolChars or cleared, of each message dropped behind
-	// the summary, and of reasoning that is cleared; the projection and the
-	// summary's catalog name their references.
+	// Offload, when set, keeps originals of truncated or cleared tool
+	// results and reasoning and of messages dropped behind the summary.
+	// A store failure falls back to compression without a reference and
+	// increments Result.Metadata["contextkit.offload_failures"].
 	Offload contextkit.OffloadStore
 	// CatalogEntries bounds the dropped steps a summary lists, newest kept;
 	// zero means 12.
@@ -135,9 +137,6 @@ func New(cfg Config) *Compressor {
 	if cfg.KeepRecentToolResults == 0 {
 		cfg.KeepRecentToolResults = 3
 	}
-	if cfg.CompactTarget <= 0 || cfg.CompactTarget > 1 {
-		cfg.CompactTarget = 0.5
-	}
 	if cfg.ClearTarget <= 0 || cfg.ClearTarget > 1 {
 		cfg.ClearTarget = 0.7
 	}
@@ -156,6 +155,11 @@ func New(cfg Config) *Compressor {
 	return &Compressor{cfg: cfg}
 }
 
+// Budget returns the configured limits before any per-request override.
+func (c *Compressor) Budget() contextkit.Budget {
+	return c.cfg.Budget
+}
+
 func (c *Compressor) Compress(ctx context.Context, req contextkit.Request) (*contextkit.Result, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -171,36 +175,50 @@ func (c *Compressor) Compress(ctx context.Context, req contextkit.Request) (*con
 	}
 
 	result := &contextkit.Result{Profile: profile, Levels: contextkit.LevelsForProfile(profile)}
-	messages, truncated := c.budgetToolMessages(ctx, req.Messages)
+	system, previous, originals := split(req.Messages)
+	offload := c.offloader(ctx, originals, result)
+	conversation, truncated, err := c.budgetToolMessages(originals, offload)
+	if err != nil {
+		return nil, err
+	}
 	if truncated {
 		result.Applied = append(result.Applied, contextkit.StepToolBudget)
 	}
-	system, previous, conversation := split(messages)
-	costOf := c.coster(budget)
+	costOf := c.coster(ctx, budget)
 	base := costOf(system)
-	fitsWhole := func(conversation []contextkit.Message) bool {
-		return !budget.Bounded() || budget.fits(base.add(costOf(previous)).add(costOf(conversation)))
+	fixed := base.add(costOf(previous))
+	recentCost := costOf(conversation)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	// Clearing and truncating each change one message at a time. Reprice
+	// only the changed message, including its new reference and metadata.
+	changed := func(before, after contextkit.Message) cost {
+		recentCost = recentCost.sub(costOf([]contextkit.Message{before})).add(costOf([]contextkit.Message{after}))
+		return fixed.add(recentCost)
 	}
 
 	// The cheap steps keep every message and its place in the conversation.
-	if !fitsWhole(conversation) && c.cfg.KeepRecentReasoning > 0 {
+	if !budget.fits(fixed.add(recentCost)) && c.cfg.KeepRecentReasoning > 0 {
 		var cleared []contextkit.Message
-		conversation, cleared = clearReasoning(conversation, c.cfg.KeepRecentReasoning)
-		for _, original := range cleared {
-			c.offload(ctx, original)
+		cleared, err = clearReasoning(conversation, c.cfg.KeepRecentReasoning, offload)
+		if err != nil {
+			return nil, err
 		}
 		if len(cleared) > 0 {
+			recentCost = costOf(conversation)
 			result.Applied = append(result.Applied, contextkit.StepClearReasoning)
 			result.Cleared = append(result.Cleared, cleared...)
 		}
 	}
-	if !fitsWhole(conversation) && c.cfg.KeepRecentToolResults > 0 {
-		var cleared []contextkit.Message
+	if !budget.fits(fixed.add(recentCost)) && c.cfg.KeepRecentToolResults > 0 {
 		target := budget.scale(c.cfg.ClearTarget)
-		belowTarget := func(conversation []contextkit.Message) bool {
-			return target.fits(base.add(costOf(previous)).add(costOf(conversation)))
+		cleared, err := c.clearToolResults(conversation, offload, func(before, after contextkit.Message) bool {
+			return target.fits(changed(before, after))
+		})
+		if err != nil {
+			return nil, err
 		}
-		conversation, cleared = c.clearToolResults(ctx, conversation, belowTarget)
 		if len(cleared) > 0 {
 			result.Applied = append(result.Applied, contextkit.StepClearToolResults)
 			result.Cleared = append(result.Cleared, cleared...)
@@ -216,29 +234,55 @@ func (c *Compressor) Compress(ctx context.Context, req contextkit.Request) (*con
 	if summarizing {
 		// Summarizing is the costly step: leave room so the next calls fit
 		// without it.
-		windowBudget = windowBudget.scale(c.cfg.CompactTarget)
+		target := c.cfg.CompactTarget
+		if target > 0 && target <= 1 {
+			windowBudget = windowBudget.scale(target)
+		} else if reserve.Bounded() {
+			windowBudget = windowBudget.scale(0.5)
+		}
 	}
 	// The window leaves room for the summary: a Summarizer's reserve, or the
 	// placeholder the dropped messages would get.
+	var catalog *catalogIndex
 	fits := func(dropped []contextkit.Message, kept cost) bool {
+		if ctx.Err() != nil {
+			return false
+		}
 		withSummary := base.add(kept)
 		if reserve.Bounded() {
 			return windowBudget.fits(withSummary)
 		}
 		if len(dropped) > 0 || len(previous) > 0 {
-			withSummary = withSummary.add(costOf([]contextkit.Message{c.placeholderFor(previous, dropped, c.cfg.Offload != nil, budget)}))
+			// Candidates remove progressively shorter prefixes. Parse the
+			// largest one once, then price only the visible catalog entries.
+			if catalog == nil {
+				catalog = newCatalogIndex(previous, dropped, c.cfg.Offload != nil)
+			}
+			placeholder := c.placeholderFor(ctx, catalog, len(dropped), budget)
+			withSummary = withSummary.add(costOf([]contextkit.Message{placeholder}))
 		}
 		return windowBudget.fits(withSummary)
 	}
-	dropped, recent := []contextkit.Message(nil), conversation
-	if !fitsWhole(conversation) {
-		dropped, recent, _ = windowStart(conversation, c.cfg.MinRecent, costOf, fits)
+	pinned := -1
+	if !budget.fits(fixed.add(recentCost)) {
+		result.Dropped, pinned, recentCost = windowStart(conversation, c.cfg.MinRecent, costOf, fits)
+		if pinned >= 0 {
+			// Apply the same permutation to the private source slice so the
+			// offloader sees the matching original at every window index.
+			pinRequest(conversation, pinned, result.Dropped)
+			pinRequest(originals, pinned, result.Dropped)
+		}
 	}
-	result.Dropped = len(dropped)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	dropped, recent := conversation[:result.Dropped], conversation[result.Dropped:]
 	if c.cfg.Offload != nil {
-		dropped = cloneMessages(dropped)
 		for index := range dropped {
-			dropped[index].Ref = c.offload(ctx, dropped[index])
+			dropped[index].Ref, err = offload(index)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 
@@ -253,14 +297,24 @@ func (c *Compressor) Compress(ctx context.Context, req contextkit.Request) (*con
 		}
 		summaries = []contextkit.Message{summary}
 		result.Summary = summary.Content
+		if pinned >= 0 && len(result.Collapses) > 0 {
+			position := len(previous) + pinned
+			result.Collapses[0].PinnedUserIndex = &position
+		}
+		fixed = base.add(costOf(summaries))
 	case len(previous) > 0:
 		summaries = previous
 		result.Summary = previous[len(previous)-1].Content
 	}
-	fixed := base.add(costOf(summaries))
-	if budget.Bounded() && !budget.fits(fixed.add(costOf(recent))) {
-		var cleared []contextkit.Message
-		recent, cleared = truncateToFit(recent, func(kept []contextkit.Message) bool { return budget.fits(fixed.add(costOf(kept))) })
+	if !budget.fits(fixed.add(recentCost)) {
+		cleared, err := truncateToFit(ctx, recent, func(i int) (string, error) {
+			return offload(result.Dropped + i)
+		}, func(before, after contextkit.Message) bool {
+			return budget.fits(changed(before, after))
+		})
+		if err != nil {
+			return nil, err
+		}
 		if len(cleared) > 0 {
 			result.Applied = append(result.Applied, contextkit.StepTruncate)
 			result.Cleared = append(result.Cleared, cleared...)
@@ -269,8 +323,11 @@ func (c *Compressor) Compress(ctx context.Context, req contextkit.Request) (*con
 	out = append(out, summaries...)
 	out = append(out, recent...)
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	result.Messages = out
-	result.OverBudget = budget.Bounded() && !budget.fits(fixed.add(costOf(recent)))
+	result.OverBudget = !budget.fits(fixed.add(recentCost))
 	return result, nil
 }
 
@@ -283,6 +340,15 @@ func (c *Compressor) summaryReserve(budget limits) limits {
 	if c.cfg.Summarizer == nil || c.cfg.Profile != contextkit.ProfileDeep || !budget.Bounded() {
 		return limits{}
 	}
+	// Some token counters price only stored messages (for example by ID).
+	// A generated summary then has no cost in this budget. Leave all of it
+	// for the tail unless the caller explicitly requested a reserve.
+	if budget.MaxChars <= 0 && budget.MaxTokens > 0 {
+		summary := contextkit.Message{Role: contextkit.RoleSystem, Content: placeholderPrefix}
+		if c.cfg.CountTokens(summary) == 0 {
+			return limits{}
+		}
+	}
 	fifth := func(limit int) int {
 		if limit <= 0 {
 			return 0
@@ -292,27 +358,20 @@ func (c *Compressor) summaryReserve(budget limits) limits {
 	return limits{Budget: contextkit.Budget{MaxChars: fifth(budget.MaxChars), MaxTokens: fifth(budget.MaxTokens)}}
 }
 
-// placeholder is the summary written without a Summarizer for the dropped
-// messages, counting those the previous summaries already omitted.
-// placeholderFor builds the placeholder; assumeRefs sizes the catalog as if
-// every dropped message had a reference, for messages not offloaded yet. The
-// catalog takes at most catalogShare of the budget.
-func (c *Compressor) placeholderFor(previous, dropped []contextkit.Message, assumeRefs bool, budget limits) contextkit.Message {
-	total, images := len(dropped), imageCount(dropped)
-	for _, msg := range previous {
-		total += summaryCount(msg, droppedTotalKey, omittedPattern)
-		images += summaryCount(msg, droppedImagesKey, imagesPattern)
-	}
+// placeholderFor counts earlier omissions and lists the newest entries
+// that fit within catalogShare of the budget.
+func (c *Compressor) placeholderFor(ctx context.Context, index *catalogIndex, count int, budget limits) contextkit.Message {
+	total, images := count+index.previous, index.prefixes[count].images
 	content := fmt.Sprintf("%s%d messages omitted", placeholderPrefix, total)
 	if images > 0 {
 		content += fmt.Sprintf(" (%d images)", images)
 	}
-	costOf := c.coster(budget)
+	costOf := c.coster(ctx, budget)
 	share := budget.scale(catalogShare)
 	fitsShare := func(catalog string) bool {
 		return !budget.Bounded() || share.fits(costOf([]contextkit.Message{{Role: contextkit.RoleSystem, Content: catalog}}))
 	}
-	if catalog := c.catalog(previous, dropped, assumeRefs, fitsShare); catalog != "" {
+	if catalog := index.render(count, c.cfg.CatalogEntries, fitsShare); catalog != "" {
 		content += "\n" + catalog
 	}
 	summary := contextkit.Message{
@@ -354,9 +413,12 @@ func (c *Compressor) fitSummary(msg contextkit.Message, reserve limits, costOf f
 // summarize builds the summary message that replaces the previous summary and
 // the newly dropped messages. Deep mode also records a reversible collapse.
 func (c *Compressor) summarize(ctx context.Context, profile contextkit.Profile, summarizing bool, previous, dropped, recent []contextkit.Message, budget, reserve limits, metadata map[string]any, result *contextkit.Result) (contextkit.Message, error) {
-	summary := c.placeholderFor(previous, dropped, false, budget)
+	summary := c.placeholderFor(ctx, newCatalogIndex(previous, dropped, false), len(dropped), budget)
+	if err := ctx.Err(); err != nil {
+		return contextkit.Message{}, err
+	}
 	if profile != contextkit.ProfileDeep {
-		return c.fitSummary(summary, reserve, c.coster(budget)), nil
+		return c.fitSummary(summary, reserve, c.coster(ctx, budget)), nil
 	}
 	if c.cfg.Summarizer != nil && !summarizing {
 		result.SummaryFallback = true
@@ -395,7 +457,7 @@ func (c *Compressor) summarize(ctx context.Context, profile contextkit.Profile, 
 				body += "\n\n" + catalog
 			}
 			summary.Content = header + body
-			summary = c.fitSummary(summary, reserve, c.coster(budget))
+			summary = c.fitSummary(summary, reserve, c.coster(ctx, budget))
 			kept, _, _ := strings.Cut(strings.TrimPrefix(summary.Content, header), "\n\n"+catalogHeader)
 			result.AutoCompact = &contextkit.Compact{
 				Summary:  kept,
@@ -420,6 +482,10 @@ type cost struct {
 
 func (c cost) add(o cost) cost {
 	return cost{chars: c.chars + o.chars, tokens: c.tokens + o.tokens}
+}
+
+func (c cost) sub(o cost) cost {
+	return cost{chars: c.chars - o.chars, tokens: c.tokens - o.tokens}
 }
 
 // limits adds the fit check to contextkit.Budget. A limit the budget sets
@@ -449,11 +515,14 @@ func (b limits) minus(reserve limits) limits {
 }
 
 // coster prices messages for the limits the budget sets, so CountTokens runs
-// only under a token limit.
-func (c *Compressor) coster(b limits) func([]contextkit.Message) cost {
+// only under a token limit. Compress discards partial counts on cancellation.
+func (c *Compressor) coster(ctx context.Context, b limits) func([]contextkit.Message) cost {
 	return func(messages []contextkit.Message) cost {
 		var total cost
 		for _, msg := range messages {
+			if ctx.Err() != nil {
+				break
+			}
 			total.chars += msg.CharLen()
 			if b.MaxTokens > 0 {
 				total.tokens += c.cfg.CountTokens(msg)
@@ -463,44 +532,54 @@ func (c *Compressor) coster(b limits) func([]contextkit.Message) cost {
 	}
 }
 
-// windowStart splits a conversation that does not fit whole into the
-// dropped messages and the kept window, and returns what the window costs.
+// windowStart returns how many messages to drop, which user to pin (-1
+// for none), and the cost of the kept window.
 // The window always holds the last minRecent messages and starts on a step
 // boundary (see stepBoundaries), so no tool reply loses its call. It extends
 // back over earlier steps while they fit together with the summary of the
 // rest. When it starts inside the last turn, the turn's user message is kept
 // too, ahead of the window, so the model keeps the request it is working on.
-func windowStart(messages []contextkit.Message, minRecent int, costOf func([]contextkit.Message) cost, fits func([]contextkit.Message, cost) bool) (dropped, kept []contextkit.Message, keptCost cost) {
+func windowStart(messages []contextkit.Message, minRecent int, costOf func([]contextkit.Message) cost, fits func([]contextkit.Message, cost) bool) (int, int, cost) {
 	boundaries, lastUser := stepBoundaries(messages)
-	split := func(cut int) ([]contextkit.Message, []contextkit.Message) {
-		if lastUser >= 0 && cut > lastUser {
-			dropped := append(append([]contextkit.Message(nil), messages[:lastUser]...), messages[lastUser+1:cut]...)
-			return dropped, append([]contextkit.Message{messages[lastUser]}, messages[cut:]...)
-		}
-		return messages[:cut], messages[cut:]
-	}
 	limit := max(len(messages)-minRecent, 0)
-	cut := 0
-	for _, b := range boundaries {
-		if b <= limit {
-			cut = b
-		}
+	i := len(boundaries) - 1
+	for boundaries[i] > limit {
+		i--
 	}
-	dropped, kept = split(cut)
-	keptCost = costOf(kept)
-	for i := len(boundaries) - 1; i >= 0; i-- {
-		b := boundaries[i]
-		if b >= cut {
-			continue
+	cut := boundaries[i]
+	dropped := messages[:cut]
+	kept := costOf(messages[cut:])
+	if lastUser >= 0 && cut > lastUser {
+		// The last user stays in every candidate, including those that
+		// reach an earlier turn. Exclude it from the droppable prefix once.
+		kept = kept.add(costOf(messages[lastUser : lastUser+1]))
+		dropped = make([]contextkit.Message, 0, cut-1)
+		dropped = append(dropped, messages[:lastUser]...)
+		dropped = append(dropped, messages[lastUser+1:cut]...)
+	}
+	for i--; i >= 0; i-- {
+		n := boundaries[i]
+		if lastUser >= 0 && n > lastUser {
+			n--
 		}
-		nextDropped, nextKept := split(b)
-		nextCost := costOf(nextKept)
-		if !fits(nextDropped, nextCost) {
+		next := kept.add(costOf(dropped[n:]))
+		if !fits(dropped[:n], next) {
 			break
 		}
-		cut, dropped, kept, keptCost = b, nextDropped, nextKept, nextCost
+		cut, dropped, kept = boundaries[i], dropped[:n], next
 	}
-	return dropped, kept, keptCost
+	if lastUser >= 0 && cut > lastUser {
+		return len(dropped), lastUser, kept
+	}
+	return len(dropped), -1, kept
+}
+
+// pinRequest moves the user to the front of the kept suffix, preserving
+// the order within the dropped prefix.
+func pinRequest(messages []contextkit.Message, user, dropped int) {
+	request := messages[user]
+	copy(messages[user:dropped], messages[user+1:dropped+1])
+	messages[dropped] = request
 }
 
 // stepBoundaries lists the indexes a kept window may start at, and the index
@@ -534,10 +613,10 @@ func stepBoundaries(messages []contextkit.Message) ([]int, int) {
 // budgetToolMessages projects tool messages and truncates results over
 // MaxToolChars, offloading their full content first when an OffloadStore is
 // set. It reports whether it truncated any.
-func (c *Compressor) budgetToolMessages(ctx context.Context, messages []contextkit.Message) ([]contextkit.Message, bool) {
+func (c *Compressor) budgetToolMessages(messages []contextkit.Message, offload offloadFunc) ([]contextkit.Message, bool, error) {
 	out := make([]contextkit.Message, 0, len(messages))
 	truncated := false
-	for _, msg := range messages {
+	for i, msg := range messages {
 		copied := cloneMessage(msg)
 		if copied.Role == contextkit.RoleTool && !isProjected(copied) {
 			limit := c.cfg.MaxToolChars
@@ -546,14 +625,18 @@ func (c *Compressor) budgetToolMessages(ctx context.Context, messages []contextk
 				// archived; truncating it again would defeat the read.
 				limit = 0
 			} else if limit > 0 && len([]rune(copied.Content)) > limit {
-				copied.Ref = c.offload(ctx, copied)
+				ref, err := offload(i)
+				if err != nil {
+					return nil, false, err
+				}
+				copied.Ref = ref
 			}
 			copied = toolprojection.Project(copied, toolprojection.Config{MaxResultChars: limit})
 			truncated = truncated || copied.Metadata["contextkit.tool_truncated"] == true
 		}
 		out = append(out, copied)
 	}
-	return out, truncated
+	return out, truncated, nil
 }
 
 // ReadBackKey marks a tool message whose content was read back from an
@@ -570,17 +653,36 @@ func isProjected(msg contextkit.Message) bool {
 	return projected
 }
 
-// offload stores a tool result's content and returns its reference: the one
-// it already has, a new one, or none when no store is set or it fails.
-func (c *Compressor) offload(ctx context.Context, msg contextkit.Message) string {
-	if msg.Ref != "" || c.cfg.Offload == nil || isReadBack(msg) {
-		return msg.Ref
+type offloadFunc func(index int) (string, error)
+
+// offloader is local to one compression. Store the source, not a projected
+// tool wrapper or an already shortened field. Reuse a successful reference
+// if another step removes more of the same message.
+func (c *Compressor) offloader(ctx context.Context, originals []contextkit.Message, result *contextkit.Result) offloadFunc {
+	return func(index int) (string, error) {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		msg := &originals[index]
+		if msg.Ref != "" || c.cfg.Offload == nil || isReadBack(*msg) {
+			return msg.Ref, nil
+		}
+		ref, err := c.cfg.Offload.Offload(ctx, cloneMessage(*msg))
+		if ctxErr := dependencyContextError(ctx, err); ctxErr != nil {
+			return "", ctxErr
+		}
+		if err != nil || ref == "" {
+			const key = "contextkit.offload_failures"
+			if result.Metadata == nil {
+				result.Metadata = make(map[string]any)
+			}
+			failures, _ := result.Metadata[key].(int)
+			result.Metadata[key] = failures + 1
+			return "", nil
+		}
+		msg.Ref = ref
+		return ref, nil
 	}
-	ref, err := c.cfg.Offload.Offload(ctx, cloneMessage(msg))
-	if err != nil {
-		return ""
-	}
-	return ref
 }
 
 // split separates real system messages and summaries left by an earlier
@@ -589,9 +691,9 @@ func split(messages []contextkit.Message) (system, previous, conversation []cont
 	for _, msg := range messages {
 		switch {
 		case isSummary(msg):
-			previous = append(previous, msg)
+			previous = append(previous, cloneMessage(msg))
 		case msg.Role == contextkit.RoleSystem:
-			system = append(system, msg)
+			system = append(system, cloneMessage(msg))
 		default:
 			conversation = append(conversation, msg)
 		}
@@ -627,14 +729,6 @@ func summaryCount(msg contextkit.Message, key string, pattern *regexp.Regexp) in
 		}
 	}
 	return 0
-}
-
-func imageCount(messages []contextkit.Message) int {
-	total := 0
-	for _, msg := range messages {
-		total += len(msg.Images)
-	}
-	return total
 }
 
 func joinContents(messages []contextkit.Message) string {

@@ -21,6 +21,10 @@ var _ ports.StreamingLLMClient = (*Client)(nil)
 // complete response, including tool calls and usage, assembled from the
 // stream. Limits.MaxResponseBytes bounds the whole stream. A server that
 // ignores the stream flag and answers with JSON is handled as one delta.
+//
+// For templates opening <think> in the prompt, call WithPreopenedThink
+// before streaming. Otherwise a lone </think> arriving after plain text
+// was already delivered can only be recognized in the final response.
 func (c *Client) ChatStream(ctx context.Context, req ports.ChatRequest, onDelta func(ports.ChatDelta) error) (*ports.ChatResponse, error) {
 	payload, err := c.requestPayload(req, true)
 	if err != nil {
@@ -53,7 +57,10 @@ func (c *Client) ChatStream(ctx context.Context, req ports.ChatRequest, onDelta 
 	if c.limits.MaxResponseBytes > 0 {
 		body = &boundedReader{reader: resp.Body, remaining: c.limits.MaxResponseBytes}
 	}
-	assembler := streamAssembler{splitTags: !c.config.KeepThinkTags, client: c}
+	assembler := streamAssembler{splitTags: !c.config.KeepThinkTags}
+	if assembler.splitTags && c.preopenedThink {
+		assembler.think.state = thinkInside
+	}
 	if err := readServerSentEvents(body, func(data []byte) error {
 		return assembler.add(data, onDelta)
 	}); err != nil {
@@ -63,7 +70,7 @@ func (c *Client) ChatStream(ctx context.Context, req ports.ChatRequest, onDelta 
 		}
 		return nil, err
 	}
-	return assembler.response()
+	return assembler.response(onDelta)
 }
 
 // ProviderStreamRequestSHA256 returns the digest of the exact JSON body
@@ -172,7 +179,6 @@ type streamChunk struct {
 // is concatenated and tool calls are merged by index, since a call's ID and
 // name arrive once and its arguments arrive in pieces.
 type streamAssembler struct {
-	client    *Client
 	content   strings.Builder
 	reasoning strings.Builder
 	toolCalls []chatToolCall
@@ -223,7 +229,13 @@ func (a *streamAssembler) add(data []byte, onDelta func(ports.ChatDelta) error) 
 		}
 	}
 	if reasoning := delta.ReasoningContent + delta.Reasoning; reasoning != "" {
-		a.fieldReasoning = true
+		if !a.fieldReasoning {
+			// Release ambiguous text before switching to field-based routing.
+			if err := a.flush(onDelta); err != nil {
+				return err
+			}
+			a.fieldReasoning = true
+		}
 		if err := a.emit(onDelta, "", reasoning); err != nil {
 			return err
 		}
@@ -252,22 +264,38 @@ func (a *streamAssembler) emit(onDelta func(ports.ChatDelta) error, content, rea
 	return nil
 }
 
-func (a *streamAssembler) response() (*ports.ChatResponse, error) {
+func (a *streamAssembler) flush(onDelta func(ports.ChatDelta) error) error {
+	content, reasoning := a.think.flush()
+	return a.emit(onDelta, content, reasoning)
+}
+
+func (a *streamAssembler) response(onDelta func(ports.ChatDelta) error) (*ports.ChatResponse, error) {
+	if err := a.flush(onDelta); err != nil {
+		return nil, err
+	}
 	if a.usage == nil {
 		return nil, newProviderError("usage_missing", true, ErrUsageMissing)
 	}
-	content, reasoning := a.think.flush()
-	a.content.WriteString(content)
-	a.reasoning.WriteString(reasoning)
-	// A block the template opened in the prompt has only a closing tag,
-	// which shows only at the end; it was streamed as content.
-	return a.client.chatResponse(a.content.String(), a.reasoning.String(), a.toolCalls, *a.usage)
+	content, reasoning := a.content.String(), a.reasoning.String()
+	if a.think.state == thinkPlain && !a.fieldReasoning {
+		// A template-opened block may have ended after the first plain
+		// delta. Keep the final response correct even in automatic mode.
+		reasoning, content = ports.SplitThinkTags(content)
+	}
+	return chatResponse(content, reasoning, a.toolCalls, *a.usage)
 }
+
+const (
+	thinkDeciding = iota
+	thinkInside
+	thinkAnswer
+	thinkPlain
+)
 
 // thinkSplitter separates a leading <think>...</think> block from streamed
 // content, holding back only what could still be part of a tag.
 type thinkSplitter struct {
-	state   int // 0 deciding, 1 inside the block, 2 answer
+	state   int
 	pending string
 	// answerStarted records that answer text was emitted, so only the
 	// whitespace right after the closing tag is dropped.
@@ -278,23 +306,29 @@ func (s *thinkSplitter) add(text string) (content, reasoning string) {
 	s.pending += text
 	for {
 		switch s.state {
-		case 0:
+		case thinkDeciding:
 			trimmed := strings.TrimLeft(s.pending, " \t\r\n")
 			if strings.HasPrefix(trimmed, "<think>") {
-				s.state, s.pending = 1, trimmed[len("<think>"):]
+				s.state, s.pending = thinkInside, trimmed[len("<think>"):]
 				continue
 			}
-			if strings.HasPrefix("<think>", trimmed) {
+			// A lone closing tag is unambiguous until the first plain
+			// delta has left the splitter.
+			if end := strings.Index(s.pending, "</think>"); end >= 0 && !strings.Contains(s.pending[:end], "<think>") {
+				s.state = thinkInside
+				continue
+			}
+			if strings.HasPrefix("<think>", trimmed) || strings.HasPrefix("</think>", trimmed) {
 				return "", "" // could still become the tag
 			}
-			s.state = 2
+			s.state = thinkPlain
 			s.answerStarted = true
 			content, s.pending = s.pending, ""
 			return content, ""
-		case 1:
+		case thinkInside:
 			if end := strings.Index(s.pending, "</think>"); end >= 0 {
 				reasoning = s.pending[:end]
-				s.state, s.pending = 2, s.pending[end+len("</think>"):]
+				s.state, s.pending = thinkAnswer, s.pending[end+len("</think>"):]
 				more, _ := s.add("")
 				return more, reasoning
 			}
@@ -320,9 +354,9 @@ func (s *thinkSplitter) flush() (content, reasoning string) {
 	pending := s.pending
 	s.pending = ""
 	switch s.state {
-	case 1:
+	case thinkInside:
 		return "", pending
-	case 2:
+	case thinkAnswer:
 		if !s.answerStarted {
 			pending = strings.TrimLeft(pending, " \t\r\n")
 		}

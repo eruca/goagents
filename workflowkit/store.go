@@ -14,10 +14,13 @@ var ErrRunNotFound = errors.New("workflow run not found")
 var ErrNoRunnableWorkflow = errors.New("no runnable workflow")
 var ErrWorkflowLeaseNotOwned = errors.New("workflow lease not owned")
 var ErrRunExists = errors.New("workflow run already exists")
+var ErrRunIDChanged = errors.New("workflow update cannot change the run id")
+var ErrCreateStoreRequired = errors.New("workflow RunNew requires a CreateStore")
 
 type Store interface {
 	Save(ctx context.Context, run WorkflowRun) error
 	Get(ctx context.Context, id string) (WorkflowRun, error)
+	// Update applies mutate atomically. The returned run must keep the same ID.
 	Update(ctx context.Context, id string, mutate func(WorkflowRun) (WorkflowRun, error)) (WorkflowRun, error)
 }
 
@@ -57,6 +60,9 @@ type WorkflowQueryStore interface {
 	ListWorkflows(ctx context.Context, query WorkflowQuery) ([]WorkflowRun, error)
 }
 
+// QueueStore implementations use UpdatedAt as a revision for claimed runs.
+// A fresh claim or state write advances it even on a coarse clock. A heartbeat
+// changes only LeaseUntil, so it cannot invalidate the executor's revision.
 type QueueStore interface {
 	Store
 	ClaimRunnable(ctx context.Context, workerID string, lease time.Duration) (WorkflowRun, error)
@@ -96,6 +102,15 @@ func NewMemoryStore() *MemoryStore {
 	}
 }
 
+func (s *MemoryStore) workflowNow() time.Time { return s.now() }
+
+func nextRevision(previous, now time.Time) time.Time {
+	if !now.After(previous) {
+		return previous.Add(time.Nanosecond)
+	}
+	return now
+}
+
 func (s *MemoryStore) Save(ctx context.Context, run WorkflowRun) error {
 	select {
 	case <-ctx.Done():
@@ -105,10 +120,9 @@ func (s *MemoryStore) Save(ctx context.Context, run WorkflowRun) error {
 	if run.CreatedAt.IsZero() {
 		run.CreatedAt = s.now()
 	}
-	run.UpdatedAt = s.now()
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	run.UpdatedAt = nextRevision(s.runs[run.ID].UpdatedAt, s.now())
 	s.runs[run.ID] = cloneRun(run)
 	return nil
 }
@@ -166,10 +180,13 @@ func (s *MemoryStore) Update(ctx context.Context, id string, mutate func(Workflo
 	if err != nil {
 		return WorkflowRun{}, err
 	}
+	if updated.ID != id {
+		return WorkflowRun{}, ErrRunIDChanged
+	}
 	if updated.CreatedAt.IsZero() {
 		updated.CreatedAt = current.CreatedAt
 	}
-	updated.UpdatedAt = s.now()
+	updated.UpdatedAt = nextRevision(current.UpdatedAt, s.now())
 	s.runs[id] = cloneRun(updated)
 	return cloneRun(updated), nil
 }
@@ -259,7 +276,6 @@ func (s *MemoryStore) ClaimRunnable(ctx context.Context, workerID string, lease 
 		return WorkflowRun{}, fmt.Errorf("lease must be greater than zero")
 	}
 
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -276,6 +292,7 @@ func (s *MemoryStore) ClaimRunnable(ctx context.Context, workerID string, lease 
 		return left.ID < right.ID
 	})
 
+	now := s.now()
 	for _, id := range ids {
 		run := s.runs[id]
 		if run.Status != StatusPending || run.NextAttemptAt.After(now) {
@@ -286,7 +303,7 @@ func (s *MemoryStore) ClaimRunnable(ctx context.Context, workerID string, lease 
 		}
 		run.LeaseOwner = workerID
 		run.LeaseUntil = now.Add(lease)
-		run.UpdatedAt = now
+		run.UpdatedAt = nextRevision(run.UpdatedAt, now)
 		s.runs[id] = cloneRun(run)
 		return cloneRun(run), nil
 	}
@@ -309,10 +326,10 @@ func (s *MemoryStore) ExtendLease(ctx context.Context, id string, workerID strin
 		return WorkflowRun{}, fmt.Errorf("lease must be greater than zero")
 	}
 
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.now()
 	run, ok := s.runs[id]
 	if !ok {
 		return WorkflowRun{}, ErrRunNotFound
@@ -321,7 +338,6 @@ func (s *MemoryStore) ExtendLease(ctx context.Context, id string, workerID strin
 		return WorkflowRun{}, ErrWorkflowLeaseNotOwned
 	}
 	run.LeaseUntil = now.Add(lease)
-	run.UpdatedAt = now
 	s.runs[id] = cloneRun(run)
 	return cloneRun(run), nil
 }
@@ -339,10 +355,10 @@ func (s *MemoryStore) ReleaseLease(ctx context.Context, id string, workerID stri
 		return WorkflowRun{}, fmt.Errorf("worker id is required")
 	}
 
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.now()
 	run, ok := s.runs[id]
 	if !ok {
 		return WorkflowRun{}, ErrRunNotFound
@@ -356,7 +372,7 @@ func (s *MemoryStore) ReleaseLease(ctx context.Context, id string, workerID stri
 		run.LeaseOwner = ""
 		run.LeaseUntil = time.Time{}
 	}
-	run.UpdatedAt = now
+	run.UpdatedAt = nextRevision(run.UpdatedAt, now)
 	s.runs[id] = cloneRun(run)
 	return cloneRun(run), nil
 }
@@ -368,10 +384,10 @@ func (s *MemoryStore) FailExpiredRunning(ctx context.Context, reason string) ([]
 	default:
 	}
 
-	now := s.now()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	now := s.now()
 	var failed []WorkflowRun
 	for id, run := range s.runs {
 		if run.Status != StatusRunning || run.LeaseOwner == "" || run.LeaseUntil.After(now) {
@@ -383,7 +399,7 @@ func (s *MemoryStore) FailExpiredRunning(ctx context.Context, reason string) ([]
 		run.NextAttemptAt = time.Time{}
 		run.LeaseOwner = ""
 		run.LeaseUntil = time.Time{}
-		run.UpdatedAt = now
+		run.UpdatedAt = nextRevision(run.UpdatedAt, now)
 		s.runs[id] = cloneRun(run)
 		failed = append(failed, cloneRun(run))
 	}

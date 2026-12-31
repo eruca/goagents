@@ -363,3 +363,123 @@ func TestAgentStreamWithNonStreamingLLMHasNoDeltas(t *testing.T) {
 		t.Fatalf("result = %+v, %v", result, err)
 	}
 }
+
+func TestStreamWaitIsRepeatableAndConcurrent(t *testing.T) {
+	agent, err := NewAgent(WithLLM(&mockLLM{}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := agent.Stream(t.Context(), RunRequest{Input: "empty"})
+	defer stream.DiscardEvents()
+	first, err := stream.Wait()
+	if !errors.Is(err, ErrEmptyResponse) || first == nil {
+		t.Fatalf("first result=%+v, err=%v", first, err)
+	}
+	const n = 16
+	matched := make(chan bool, n)
+	for range n {
+		go func() {
+			got, waitErr := stream.Wait()
+			matched <- got == first && waitErr == err
+		}()
+	}
+	timeout := time.After(time.Second)
+	for range n {
+		select {
+		case ok := <-matched:
+			if !ok {
+				t.Fatal("Wait changed the result or error")
+			}
+		case <-timeout:
+			t.Fatal("repeated Wait blocked")
+		}
+	}
+}
+
+func TestStreamSlowConsumerQueueLimitIsOptIn(t *testing.T) {
+	for _, limit := range []int{0, 3} {
+		text := strings.Repeat("x", 8192)
+		recorder := &recordingEventSink{}
+		model := &streamingLLM{chunk: 1, mockLLM: mockLLM{responses: []*ports.ChatResponse{{Content: text}}}}
+		agent, err := NewAgent(WithLLM(model), WithEventSink(recorder), WithStreamQueueLimit(limit))
+		if err != nil {
+			t.Fatal(err)
+		}
+		stream := agent.Stream(t.Context(), RunRequest{Input: "hello"})
+		defer stream.DiscardEvents()
+		result, err := stream.Wait()
+		if err != nil || result.Content != text || !recorder.hasEvent(EventFinalized, result.RunID) {
+			t.Fatalf("limit=%d, err=%v, missing final result or sink event", limit, err)
+		}
+		total := len(recorder.events) + len(text)
+		kept := total
+		if limit > 0 {
+			kept = limit
+		}
+		if got := stream.DroppedEvents(); got != uint64(total-kept) {
+			t.Fatalf("limit=%d, dropped=%d, want %d", limit, got, total-kept)
+		}
+		count := 0
+		var terminal bool
+		for event := range stream.Events {
+			if terminal {
+				t.Fatal("event after terminal result")
+			}
+			if event.Done {
+				terminal = true
+				if event.Result != result || event.Error != nil {
+					t.Fatal("terminal event differs from Wait")
+				}
+				continue
+			}
+			if limit > 0 && !reflect.DeepEqual(event.Event, recorder.events[count]) {
+				t.Fatalf("event %d out of order", count)
+			}
+			count++
+		}
+		if !terminal || count != kept {
+			t.Fatalf("limit=%d, terminal=%t, kept=%d, want %d", limit, terminal, count, kept)
+		}
+	}
+}
+
+type waitForCancelLLM struct{ started chan struct{} }
+
+func (m waitForCancelLLM) Chat(ctx context.Context, _ ports.ChatRequest) (*ports.ChatResponse, error) {
+	close(m.started)
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestBoundedStreamCancellationPreservesTerminalEvent(t *testing.T) {
+	model := waitForCancelLLM{started: make(chan struct{})}
+	agent, err := NewAgent(WithLLM(model), WithStreamQueueLimit(1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := agent.Stream(ctx, RunRequest{Input: "hello"})
+	defer stream.DiscardEvents()
+	select {
+	case <-model.started:
+	case <-time.After(time.Second):
+		t.Fatal("full queue blocked the run")
+	}
+	cancel()
+	select {
+	case <-stream.done:
+	case <-time.After(time.Second):
+		t.Fatal("full queue blocked cancellation")
+	}
+	result, err := stream.Wait()
+	if result == nil || !errors.Is(err, context.Canceled) || stream.DroppedEvents() == 0 {
+		t.Fatalf("result=%+v, err=%v, drops=%d", result, err, stream.DroppedEvents())
+	}
+	if event := <-stream.Events; event.Done {
+		t.Fatal("queued event was lost")
+	}
+	if terminal := <-stream.Events; !terminal.Done || terminal.Result != result || !errors.Is(terminal.Error, context.Canceled) {
+		t.Fatalf("terminal=%+v", terminal)
+	}
+}

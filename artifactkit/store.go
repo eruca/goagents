@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+
+	"github.com/eruca/goagents/internal/metacopy"
 )
 
 var ErrArtifactNotFound = errors.New("artifact not found")
@@ -20,6 +22,14 @@ type Artifact struct {
 type Store interface {
 	Put(context.Context, Artifact) error
 	Get(context.Context, string) (Artifact, error)
+}
+
+// DiscardStore can remove an unpublished, request-unique reference after a
+// failed create. The owner must first verify that no workflow uses the ref.
+// Repeating Discard on an absent object succeeds.
+type DiscardStore interface {
+	Store
+	Discard(context.Context, string) error
 }
 
 type MemoryStore struct {
@@ -57,6 +67,16 @@ func (s *MemoryStore) Get(ctx context.Context, ref string) (Artifact, error) {
 	return cloneArtifact(artifact), nil
 }
 
+func (s *MemoryStore) Discard(ctx context.Context, ref string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.artifacts, ref)
+	return nil
+}
+
 func cloneArtifact(artifact Artifact) Artifact {
 	artifact.Content = append([]byte(nil), artifact.Content...)
 	artifact.Metadata = cloneMetadata(artifact.Metadata)
@@ -67,9 +87,5 @@ func cloneMetadata(metadata map[string]any) map[string]any {
 	if len(metadata) == 0 {
 		return nil
 	}
-	copied := make(map[string]any, len(metadata))
-	for key, value := range metadata {
-		copied[key] = value
-	}
-	return copied
+	return metacopy.Clone(metadata)
 }

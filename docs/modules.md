@@ -5,6 +5,22 @@ directory is a kit: a group of packages that owns one boundary. Kits are
 versioned and released together, but each kit's packages stay importable on
 their own, so a host only builds the kits it uses.
 
+## Storage contracts
+
+| Operation | Same ID or replay |
+| --- | --- |
+| `workflowkit.CreateStore.Create` and `Executor.RunNew` | Reject duplicates, including pending runs. |
+| `workflowkit.Store.Save` | Upsert. Use `Update` for conditional transitions. The callback must preserve the ID. |
+| `runkit.Store.Create` | Replaces the run record and retains events. `Complete` can replace an earlier terminal summary. |
+| `memorykit/pgstore.EnqueueExtraction` | Keeps the existing job for that ID. |
+| `artifactkit.Store.Put` | Replaces content. Optional `DiscardStore` supports cleanup of unpublished, request-unique refs. |
+
+The in-memory run, workflow and artifact stores and tool executor use
+`internal/metacopy`, a standard-library-only leaf. It copies nested map
+values, slices (including bytes and raw JSON) and arrays while preserving
+their Go types. Treat pointers, opaque structs and map keys as immutable.
+Durable stores still require serializable metadata.
+
 ## Kits
 
 Core kits, which import no other kit:

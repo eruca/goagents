@@ -452,8 +452,10 @@ local `record_review` write tool. It only writes
 `artifact:<workflow-id>:review-action`; it never publishes or performs network
 side effects. Before that write, the agent returns `agent_approval` with an
 opaque checkpoint ID plus tool call identity. Resolve it through
-`POST /workflows/{id}/agent-approve` using the exact `index`, `tool_call_id`,
-`tool`, and `allowed` fields. The endpoint rejects unknown request fields,
+`POST /workflows/{id}/agent-approve` with the current `checkpoint_id` and the
+exact `index`, `tool_call_id`, `tool` and `allowed` for each resolution.
+Only the original pause permits omission of `checkpoint_id`. After a new pause,
+refresh the ID before submitting a decision. The endpoint rejects unknown request fields,
 including free-form reasons. An allowed decision resumes the agent once but
 still requires the existing `POST /workflows/{id}/approve` final-output step.
 A denied decision decrypts nothing, runs no tool, and cancels the workflow.

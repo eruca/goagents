@@ -8,8 +8,9 @@ import (
 var (
 	ErrInvalidTransition = errors.New("invalid workflow status transition")
 	ErrInvalidStatus     = errors.New("invalid workflow status")
-	// ErrRunPreempted reports that a running workflow was cancelled, failed, or
-	// claimed by another lease owner, so the executor stopped writing to it.
+	ErrInvalidStep       = errors.New("invalid workflow step")
+	// ErrRunPreempted reports that a running workflow was cancelled, failed,
+	// or lost its claim, so the executor stopped writing to it.
 	ErrRunPreempted = errors.New("workflow run preempted")
 	// ErrApprovalMismatch reports an approval that names a different approval
 	// request than the one the run is waiting on.

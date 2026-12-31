@@ -251,6 +251,9 @@ func (r routingAgentRunner) RunDetailed(ctx context.Context, req agentcore.RunRe
 	if r.memory != nil {
 		ctx = withMemoryObserverRunID(ctx, req.RunID.String())
 	}
+	if tracker, _ := ctx.Value(pendingShutdownTrackerContextKey{}).(*pendingShutdownTracker); tracker != nil {
+		tracker.rememberRun(req.RunID.String())
+	}
 	return agent.RunDetailed(ctx, req)
 }
 
@@ -442,6 +445,19 @@ func (s ingestStep) Run(ctx context.Context, run workflowkit.WorkflowRun) (workf
 
 type finalizeStep struct {
 	artifacts artifactkit.Store
+	runs      runkit.Store
+}
+
+var errFinalApprovalRequired = errors.New("workflow requires an approved agent result")
+
+// A waiting tool call completes the workflow step, but it is not a final
+// decision. Only the authenticated final approval binds this output to its audit.
+func hasApprovedResult(run workflowkit.WorkflowRun) bool {
+	subject, _ := run.Metadata["approved_by"].(string)
+	return strings.TrimSpace(subject) != "" && run.AuditRef == "audit:"+run.ID+":approval" &&
+		run.AgentRunID != "" && run.OutputRef == "artifact:"+run.AgentRunID+":agent-output" &&
+		run.OutputRef != run.InputRef && run.Metadata["agent_output_ref"] == run.OutputRef &&
+		run.Metadata["approved_output_ref"] == run.OutputRef && agentApprovalFromMetadata(run.Metadata) == nil
 }
 
 func (s finalizeStep) Name() string {
@@ -449,10 +465,17 @@ func (s finalizeStep) Name() string {
 }
 
 func (s finalizeStep) Run(ctx context.Context, run workflowkit.WorkflowRun) (workflowkit.StepResult, error) {
-	approvedBy, _ := run.Metadata["approved_by"].(string)
-	if approvedBy == "" {
-		approvedBy = "unknown"
+	if !hasApprovedResult(run) {
+		return workflowkit.StepResult{}, errFinalApprovalRequired
 	}
+	record, err := s.runs.Get(ctx, run.AgentRunID)
+	if err != nil {
+		return workflowkit.StepResult{}, err
+	}
+	if record.WorkflowID != run.ID || record.Status != runkit.StatusSucceeded || record.Summary.ContentRef != run.OutputRef {
+		return workflowkit.StepResult{}, errFinalApprovalRequired
+	}
+	approvedBy, _ := run.Metadata["approved_by"].(string)
 	source, err := s.artifacts.Get(ctx, run.OutputRef)
 	if err != nil {
 		return workflowkit.StepResult{}, err

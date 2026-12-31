@@ -86,25 +86,45 @@ func (s *Store) searchExact(ctx context.Context, query memorykit.CandidateQuery)
 // with memorykit.RankFullText, the BM25 variant memorystore uses. Words match
 // a memory's search_words and Chinese and Japanese grams its search_grams,
 // both split by memorykit the same way memorystore splits them, and both
-// found through GIN indexes. SQL computes only integers: the Scope's
-// statistics, and each matching memory's IDF weight sum and length. Scoring,
-// the cutoff, and the order happen in Go, so both stores rank alike. The
-// statistics and the matches are read in one repeatable-read snapshot.
+// found through GIN indexes. One term needs only SQL ordering by length
+// and the shared tie breakers. With several terms the scope statistics and
+// matches come from one repeatable-read snapshot for ranking in Go.
 func (s *Store) searchFullText(ctx context.Context, query memorykit.CandidateQuery) ([]memorykit.Candidate, error) {
 	words, grams := memorykit.SearchTerms(query.Text)
 	if len(words) == 0 && len(grams) == 0 {
 		return []memorykit.Candidate{}, nil
 	}
+	const eligible = `m.tenant_id = $1 AND m.subject_type = $2 AND m.subject_id = $3
+		  AND m.status = 'active'
+		  AND m.valid_from <= $4
+		  AND (m.valid_until IS NULL OR m.valid_until > $4)`
+
+	// A single word or gram gives every match the same positive weight.
+	// None fail the half-best cutoff and BM25 then decreases strictly with
+	// length. Apply the same tie breakers as RankFullText before LIMIT so
+	// common terms never transfer the entire matching set to Go.
+	if len(words)+len(grams) == 1 {
+		rows, err := s.db.QueryContext(ctx, `SELECT `+qualifiedMemoryColumns+`
+			FROM memories m WHERE `+eligible+`
+			  AND (m.search_words && $5::text[] OR m.search_grams && $6::text[])
+			  AND (cardinality($7::text[]) = 0 OR m.kind = ANY($7::text[]))
+			ORDER BY cardinality(m.search_words) + cardinality(m.search_grams),
+			         m.importance DESC, m.updated_at DESC, m.id
+			LIMIT $8`,
+			query.Scope.TenantID, query.Scope.SubjectType, query.Scope.SubjectID, query.Now,
+			words, grams, kindStrings(query.Kinds), query.FullTextLimit)
+		if err != nil {
+			return nil, wrapBackend("single-term full-text candidates", err)
+		}
+		return scanCandidates(rows, memorykit.ChannelFullText, false)
+	}
+
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return nil, wrapBackend("full-text snapshot", err)
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	const eligible = `m.tenant_id = $1 AND m.subject_type = $2 AND m.subject_id = $3
-		  AND m.status = 'active'
-		  AND m.valid_from <= $4
-		  AND (m.valid_until IS NULL OR m.valid_until > $4)`
 	stats := memorykit.FullTextStats{WordDocuments: make([]int, len(words)), GramDocuments: make([]int, len(grams))}
 	if err := tx.QueryRowContext(ctx, `
 		SELECT count(*), coalesce(sum(cardinality(m.search_words) + cardinality(m.search_grams)), 0)

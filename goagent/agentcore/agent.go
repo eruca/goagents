@@ -33,6 +33,7 @@ type Agent struct {
 	maxOutputTokens      int
 	reasoningReplay      ReasoningReplay
 	maxIterations        int
+	streamQueueLimit     int
 }
 
 type Option func(*Agent)
