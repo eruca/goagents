@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"log"
 	"time"
 
 	"github.com/eruca/goagents/runkit"
@@ -29,15 +30,56 @@ func (s *Server) finalizeWorkflowShutdownTracked(
 	workflowID string,
 	tracker *pendingShutdownTracker,
 ) error {
+	return s.interruptWorkflow(ctx, workflowID, tracker, hostShutdownTimeoutCode)
+}
+
+// ForceStop owns shutdown reconciliation. For an ordinary disconnect the
+// request is already cancelled, so give just the cleanup a bounded lifetime.
+func (s *Server) finishDisconnectedRequest(ctx context.Context, id string, tracker *pendingShutdownTracker) {
+	if ctx.Err() == nil || errors.Is(context.Cause(ctx), errHostStopping) {
+		return
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostCleanupTimeout)
+	defer cancel()
+	if err := s.interruptWorkflow(cleanup, id, tracker, "sync_request_interrupted"); err != nil && !errors.Is(err, workflowkit.ErrRunNotFound) {
+		log.Printf("host-api interrupted workflow cleanup: %v", err)
+	}
+}
+
+func (t *pendingShutdownTracker) owns(run workflowkit.WorkflowRun) bool {
+	if t == nil {
+		return true
+	}
+	if t.inputRef != "" {
+		return run.InputRef == t.inputRef && run.Metadata["run_mode"] == string(RunModeSync) &&
+			run.LeaseOwner == "" && run.ApprovalRef == "" && run.Metadata["approval_attempt"] == nil
+	}
+	if t.workerID != "" {
+		// The first successful shutdown write clears the owner. Permit its
+		// retry to finish linked records, never a successor's active claim.
+		return run.LeaseOwner == t.workerID || (run.LeaseOwner == "" &&
+			run.Status == workflowkit.StatusFailed && run.Error == hostShutdownTimeoutCode &&
+			(t.activeRun("") == run.AgentRunID || run.AgentRunID == t.claimedRunID))
+	}
+	if t.approvalAttempt != "" {
+		return run.Metadata["approval_attempt"] == t.approvalAttempt && run.LeaseOwner == ""
+	}
+	return true
+}
+
+func (s *Server) interruptWorkflow(ctx context.Context, workflowID string, tracker *pendingShutdownTracker, reason string) error {
 	run, err := s.workflows.Get(ctx, workflowID)
 	if err != nil {
 		return err
+	}
+	if !tracker.owns(run) {
+		return nil
 	}
 	active := run.Status == workflowkit.StatusPending || run.Status == workflowkit.StatusRunning
 	// A previous attempt may have committed the workflow failure before the
 	// AgentRun store failed. Re-enter that exact shutdown state so a later
 	// cleanup call can converge without reopening any other terminal workflow.
-	shutdownFailed := run.Status == workflowkit.StatusFailed && run.Error == hostShutdownTimeoutCode
+	shutdownFailed := run.Status == workflowkit.StatusFailed && run.Error == reason
 	if !active && !shutdownFailed {
 		return nil
 	}
@@ -45,11 +87,11 @@ func (s *Server) finalizeWorkflowShutdownTracked(
 	var workflowErr error
 	if active {
 		updated, updateErr := s.workflows.Update(ctx, workflowID, func(current workflowkit.WorkflowRun) (workflowkit.WorkflowRun, error) {
-			if current.Status != workflowkit.StatusPending && current.Status != workflowkit.StatusRunning {
+			if !tracker.owns(current) || (current.Status != workflowkit.StatusPending && current.Status != workflowkit.StatusRunning) {
 				return current, errWorkflowShutdownUnchanged
 			}
 			current.Status = workflowkit.StatusFailed
-			current.Error = hostShutdownTimeoutCode
+			current.Error = reason
 			current.LeaseOwner = ""
 			current.LeaseUntil = time.Time{}
 			return current, nil
@@ -70,19 +112,25 @@ func (s *Server) finalizeWorkflowShutdownTracked(
 	// after the execution operation is done, and Fix B re-enters this exact
 	// shutdown state within the same cleanup budget.
 	identity, hasPendingIdentity := tracker.Snapshot()
-	pendingErr := s.finalizePendingCheckpointShutdown(ctx, identity, hasPendingIdentity)
-	agentRunID := run.AgentRunID
+	pendingErr := s.failPendingCheckpoint(ctx, identity, hasPendingIdentity, reason)
+	agentRunID := tracker.activeRun(run.AgentRunID)
 	if hasPendingIdentity {
 		agentRunID = identity.RunID
 	}
-	agentRunErr := s.finalizeRunningAgentRunShutdown(ctx, agentRunID)
+	agentRunErr := s.failRunningAgentRun(ctx, agentRunID, reason)
+	// The runner reserves an ID before its first event creates the row.
+	// A durable workflow or checkpoint reference still requires a real row.
+	if !hasPendingIdentity && agentRunID != run.AgentRunID && errors.Is(agentRunErr, runkit.ErrRunNotFound) {
+		agentRunErr = nil
+	}
 	return errors.Join(workflowErr, pendingErr, agentRunErr)
 }
 
-func (s *Server) finalizePendingCheckpointShutdown(
+func (s *Server) failPendingCheckpoint(
 	ctx context.Context,
 	identity pendingShutdownIdentity,
 	present bool,
+	reason string,
 ) error {
 	if !present || s.agentApprovals == nil || s.agentApprovals.pendingFailures == nil {
 		return nil
@@ -92,7 +140,7 @@ func (s *Server) finalizePendingCheckpointShutdown(
 		RunID:          identity.RunID,
 		TenantID:       identity.TenantID,
 		DefinitionHash: identity.DefinitionHash,
-		FailureCode:    hostShutdownTimeoutCode,
+		FailureCode:    reason,
 		Now:            time.Now().UTC(),
 	})
 	// A terminal checkpoint is owned by the state transition that reached it.
@@ -189,7 +237,7 @@ func (s *Server) finalizeAgentApprovalShutdownTracked(
 		})
 	}
 
-	pendingErr := s.finalizePendingCheckpointShutdown(ctx, identity, hasPendingIdentity)
+	pendingErr := s.failPendingCheckpoint(ctx, identity, hasPendingIdentity, hostShutdownTimeoutCode)
 	agentRunID := checkpoint.RunID
 	if hasPendingIdentity {
 		agentRunID = identity.RunID

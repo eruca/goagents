@@ -138,7 +138,15 @@ error`; the underlying error is written to the host log, never to the client.
 
 ## POST /workflows
 
-Creates and runs a synchronous workflow until it waits for approval.
+Creates a workflow synchronously or enqueues it. Both modes atomically reject
+an existing ID with `409`. On a confirmed conflict, the built-in stores remove
+only the losing request's temporary input after checking the stored references.
+An uncertain commit retains its input for reconciliation.
+
+An interrupted synchronous request gets bounded cleanup scoped to its own
+execution. A still-active workflow can become `failed` with
+`sync_request_interrupted`. Process crashes and external side effects still
+require operator reconciliation.
 
 Request:
 

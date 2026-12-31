@@ -248,6 +248,8 @@ func (s *Server) runOneQueuedWorkflow(intakeCtx context.Context, executionCtx co
 		return false, false, nil
 	}
 	pendingShutdown := newPendingShutdownTracker()
+	pendingShutdown.workerID = claimed.LeaseOwner
+	pendingShutdown.claimedRunID = claimed.AgentRunID
 	handle, ok := s.executions.Begin(claimed.ID, executionQueuedWorkflow, func(ctx context.Context) error {
 		return s.finalizeWorkflowShutdownTracked(ctx, claimed.ID, pendingShutdown)
 	})

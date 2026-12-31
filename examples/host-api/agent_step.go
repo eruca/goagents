@@ -251,6 +251,9 @@ func (r routingAgentRunner) RunDetailed(ctx context.Context, req agentcore.RunRe
 	if r.memory != nil {
 		ctx = withMemoryObserverRunID(ctx, req.RunID.String())
 	}
+	if tracker, _ := ctx.Value(pendingShutdownTrackerContextKey{}).(*pendingShutdownTracker); tracker != nil {
+		tracker.rememberRun(req.RunID.String())
+	}
 	return agent.RunDetailed(ctx, req)
 }
 

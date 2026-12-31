@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/eruca/goagents/artifactkit"
 	"github.com/eruca/goagents/runkit"
 	"github.com/eruca/goagents/skillkit"
 	"github.com/eruca/goagents/workflowkit"
@@ -252,10 +253,12 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeInternalError(w, "workflow_error", err)
 		return
 	}
+	inputRef := newWorkflowInputRef(req.ID)
 	operationCtx := r.Context()
 	var pendingShutdown *pendingShutdownTracker
 	if runMode == RunModeSync {
 		pendingShutdown = newPendingShutdownTracker()
+		pendingShutdown.inputRef = inputRef
 		handle, accepted := s.executions.Begin(req.ID, executionSyncWorkflow, func(ctx context.Context) error {
 			return s.finalizeWorkflowShutdownTracked(ctx, req.ID, pendingShutdown)
 		})
@@ -266,7 +269,6 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		defer handle.Done()
 		operationCtx = withPendingShutdownTracker(operationCtx, pendingShutdown)
 	}
-	inputRef := newWorkflowInputRef(req.ID)
 	if err := putTextArtifact(operationCtx, s.artifacts, inputRef, req.Input); err != nil {
 		writeInternalError(w, "artifact_error", err)
 		return
@@ -294,6 +296,7 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		run.Status = workflowkit.StatusPending
 		if err := s.createWorkflow(operationCtx, run); err != nil {
 			if errors.Is(err, workflowkit.ErrRunExists) {
+				s.discardConflictingInput(operationCtx, req.ID, inputRef)
 				writeWorkflowExists(w)
 				return
 			}
@@ -304,12 +307,14 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusAccepted, workflowToResponse(run, runMode))
 		return
 	}
-	run, err = s.executor.Run(operationCtx, run)
+	run, err = s.executor.RunNew(operationCtx, run)
 	if errors.Is(err, workflowkit.ErrRunExists) {
+		s.discardConflictingInput(operationCtx, req.ID, inputRef)
 		writeWorkflowExists(w)
 		return
 	}
 	if err != nil {
+		s.finishDisconnectedRequest(operationCtx, req.ID, pendingShutdown)
 		writeWorkflowRunError(w, run, err)
 		return
 	}
@@ -319,14 +324,32 @@ func (s *Server) handleCreateWorkflow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusAccepted, workflowToResponse(run, runMode))
 }
 
-// createWorkflow inserts run without replacing a stored workflow when the
-// store supports it. The handler already checked that the id is free, so a
-// store without Create only races with another host creating the same id.
+// Only a definitive duplicate allows cleanup. An ambiguous create error may
+// have committed our input, so keep the object in that case.
+func (s *Server) discardConflictingInput(ctx context.Context, id, ref string) {
+	store, ok := s.artifacts.(artifactkit.DiscardStore)
+	if !ok || !isWorkflowInputRef(id, ref) {
+		return
+	}
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), hostCleanupTimeout)
+	defer cancel()
+	run, err := s.workflows.Get(cleanup, id)
+	if err != nil || run.ID != id || !isWorkflowInputRef(id, run.InputRef) ||
+		run.InputRef == ref || run.OutputRef == ref || run.Metadata["input_ref"] == ref {
+		return
+	}
+	if err := store.Discard(cleanup, ref); err != nil {
+		log.Printf("host-api conflicting input cleanup failed: %v", err)
+	}
+}
+
+// The preliminary Get cannot arbitrate creation between replicas. Both
+// modes require an insert that fails on conflict, never an upsert.
 func (s *Server) createWorkflow(ctx context.Context, run workflowkit.WorkflowRun) error {
 	if creator, ok := s.workflows.(workflowkit.CreateStore); ok {
 		return creator.Create(ctx, run)
 	}
-	return s.workflows.Save(ctx, run)
+	return workflowkit.ErrCreateStoreRequired
 }
 
 // writeWorkflowRunError reports an executor error. A failed step leaves its

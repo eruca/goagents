@@ -166,11 +166,12 @@ func TestAgentRunResponseUsesSnakeCaseFields(t *testing.T) {
 }
 
 // waitForCancelStep blocks until its context ends and reports that it did.
-type waitForCancelStep struct{ cancelled chan struct{} }
+type waitForCancelStep struct{ started, cancelled chan struct{} }
 
 func (waitForCancelStep) Name() string { return "wait_for_cancel" }
 
 func (s waitForCancelStep) Run(ctx context.Context, _ workflowkit.WorkflowRun) (workflowkit.StepResult, error) {
+	close(s.started)
 	select {
 	case <-ctx.Done():
 		close(s.cancelled)
@@ -186,7 +187,7 @@ func TestQueuedWorkerStopsRunWhenLeaseIsLost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewServer: %v", err)
 	}
-	step := waitForCancelStep{cancelled: make(chan struct{})}
+	step := waitForCancelStep{started: make(chan struct{}), cancelled: make(chan struct{})}
 	server.executor = workflowkit.NewExecutor(server.workflows, []workflowkit.Step{step})
 	ctx, cancel := context.WithCancel(context.Background())
 	stopWorkerOnCleanup(t, server, cancel)
@@ -195,6 +196,9 @@ func TestQueuedWorkerStopsRunWhenLeaseIsLost(t *testing.T) {
 		"id": "wf-lease-lost", "input": "review", "run_mode": "queued",
 	})
 	waitForWorkflowLeasePresent(t, server.workflows, "wf-lease-lost")
+	// Claiming the lease precedes step entry. A takeover before Run starts
+	// must prevent execution, so that path cannot signal cancellation here.
+	waitLifecycleSignal(t, step.started, "step entry")
 	// Another host takes the workflow over.
 	if _, err := server.workflows.Update(t.Context(), "wf-lease-lost", func(run workflowkit.WorkflowRun) (workflowkit.WorkflowRun, error) {
 		run.LeaseOwner = "host-api:other"

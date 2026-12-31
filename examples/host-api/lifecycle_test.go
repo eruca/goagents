@@ -1886,17 +1886,17 @@ func (b *lifecycleStoreBarrier) wait(ctx context.Context) {
 }
 
 type blockingShortWorkflowStore struct {
-	workflowkit.Store
+	workflowkit.CreateStore
 	barrier     *lifecycleStoreBarrier
-	blockSave   bool
+	blockCreate bool
 	blockUpdate bool
 }
 
-func (s *blockingShortWorkflowStore) Save(ctx context.Context, run workflowkit.WorkflowRun) error {
-	if s.blockSave {
+func (s *blockingShortWorkflowStore) Create(ctx context.Context, run workflowkit.WorkflowRun) error {
+	if s.blockCreate {
 		s.barrier.wait(ctx)
 	}
-	return s.Store.Save(ctx, run)
+	return s.CreateStore.Create(ctx, run)
 }
 
 func (s *blockingShortWorkflowStore) Update(
@@ -1907,7 +1907,7 @@ func (s *blockingShortWorkflowStore) Update(
 	if s.blockUpdate {
 		s.barrier.wait(ctx)
 	}
-	return s.Store.Update(ctx, id, mutate)
+	return s.CreateStore.Update(ctx, id, mutate)
 }
 
 type blockingRejectCheckpointStore struct {
@@ -1928,9 +1928,9 @@ func setupQueuedCreateShortRequest(t *testing.T) (*Server, lifecycleShortRequest
 	}
 	barrier := newLifecycleStoreBarrier()
 	server.workflows = &blockingShortWorkflowStore{
-		Store:     server.workflows,
-		barrier:   barrier,
-		blockSave: true,
+		CreateStore: server.workflows.(workflowkit.CreateStore),
+		barrier:     barrier,
+		blockCreate: true,
 	}
 	return server, lifecycleShortRequest{
 		method: http.MethodPost,
@@ -1956,7 +1956,7 @@ func setupRequeueShortRequest(t *testing.T) (*Server, lifecycleShortRequest, *li
 	})
 	barrier := newLifecycleStoreBarrier()
 	server.workflows = &blockingShortWorkflowStore{
-		Store:       server.workflows,
+		CreateStore: server.workflows.(workflowkit.CreateStore),
 		barrier:     barrier,
 		blockUpdate: true,
 	}

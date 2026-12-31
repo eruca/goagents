@@ -13,6 +13,8 @@ import (
 	"github.com/eruca/goagents/hostkit"
 )
 
+var errHostStopping = errors.New("host execution stopped")
+
 type hostAPIService struct {
 	server *Server
 	addr   string
@@ -50,7 +52,9 @@ func (s *hostAPIService) Start(ctx context.Context) error {
 
 	baseCtx := context.WithoutCancel(ctx)
 	s.intakeCtx, s.cancelIntake = context.WithCancel(baseCtx)
-	s.executionCtx, s.cancelExecution = context.WithCancel(baseCtx)
+	var stop context.CancelCauseFunc
+	s.executionCtx, stop = context.WithCancelCause(baseCtx)
+	s.cancelExecution = func() { stop(errHostStopping) }
 	s.listener = listener
 	s.httpServer = &http.Server{
 		Handler: s.requests.Wrap(s.server.Handler()),
