@@ -99,6 +99,11 @@ Pass `RunRequest.RunID` when the caller already has a trace ID; otherwise `Agent
 
 When a memory provider is configured and `RunRequest.SessionID` is set, the runner loads session memory before the current input and appends the run's new messages after a successful run.
 
+A duplicate non-empty tool call ID in one batch fails with
+`tools.ErrDuplicateToolCallID` before any tool runs. A tool can read the
+provider ID with `tools.CallIDFromContext(ctx)`. The ID can recur in another
+turn. Use a separate, durable operation ID for replayable writes.
+
 Skills are model-facing instructions. Tools are executable actions. Policy decides whether a requested tool action is allowed.
 
 ## Provider Extensions

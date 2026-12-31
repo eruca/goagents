@@ -295,3 +295,13 @@ func TestNotesArePinnedAndNeverCompressed(t *testing.T) {
 		t.Fatal("deleted notes remain")
 	}
 }
+
+func TestLLMSummarizerRejectsNilResponse(t *testing.T) {
+	summarizer, err := NewLLMSummarizer(LLMSummarizerConfig{LLM: &scriptedLLM{responses: []*ports.ChatResponse{nil}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := summarizer.Summarize(t.Context(), contextkit.SummarizeRequest{}); err == nil {
+		t.Fatal("nil response accepted")
+	}
+}

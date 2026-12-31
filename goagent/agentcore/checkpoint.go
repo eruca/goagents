@@ -108,6 +108,9 @@ func (c RunCheckpoint) validate() (RunID, error) {
 	if len(c.PendingCalls) == 0 {
 		return RunID{}, fmt.Errorf("%w: pending calls", ErrInvalidRunCheckpoint)
 	}
+	if err := tools.ValidateCallIDs(c.PendingCalls); err != nil {
+		return RunID{}, fmt.Errorf("%w: %w", ErrInvalidRunCheckpoint, err)
+	}
 	for i, call := range c.PendingCalls {
 		if call.Name == "" {
 			return RunID{}, fmt.Errorf("%w: pending call %d has no tool", ErrInvalidRunCheckpoint, i)

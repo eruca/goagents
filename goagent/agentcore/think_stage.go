@@ -52,11 +52,19 @@ func (s ThinkStage) Run(ctx context.Context, state *RunState) (StageResult, erro
 		return StageAbort, err
 	}
 	state.recordLLMCall()
+	if resp == nil {
+		return StageAbort, ErrEmptyResponse
+	}
 	state.LastResponse = resp
 	state.Usage.InputTokens += resp.Usage.InputTokens
 	state.Usage.OutputTokens += resp.Usage.OutputTokens
 	state.Usage.ReasoningTokens += resp.Usage.ReasoningTokens
 	state.PendingCalls = state.PendingCalls[:0]
+	// Validate the original batch before even a rejected call can produce
+	// a reply with an ambiguous ID or enter an approval checkpoint.
+	if err := tools.ValidateCallIDs(resp.ToolCalls); err != nil {
+		return StageAbort, err
+	}
 	var rejected []Message
 	calls, invalidJSON := normalizeToolCallInputs(resp.ToolCalls)
 	resp.ToolCalls = calls
