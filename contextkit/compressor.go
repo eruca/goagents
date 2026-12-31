@@ -69,6 +69,10 @@ type Collapse struct {
 	Summary     Message   `json:"summary"`
 	OriginalIDs []string  `json:"original_ids"`
 	Originals   []Message `json:"originals,omitempty"`
+	// PinnedUserIndex is the position in Originals of the user request
+	// kept immediately after the summary instead of being collapsed.
+	// Nil means the collapsed messages were a contiguous prefix.
+	PinnedUserIndex *int `json:"pinned_user_index,omitempty"`
 }
 
 type Compact struct {
@@ -118,11 +122,23 @@ func RestoreProjection(messages []Message, collapses []Collapse) []Message {
 
 func restore(messages []Message, byID map[string]Collapse, expanding map[string]bool) []Message {
 	restored := make([]Message, 0, len(messages))
-	for _, msg := range messages {
+	for i := 0; i < len(messages); i++ {
+		msg := messages[i]
 		if id, ok := collapseIDFromMessage(msg); ok && !expanding[id] {
 			if collapse, found := byID[id]; found {
+				originals := collapse.Originals
+				// Reinsert the request before expanding nested summaries:
+				// an earlier collapse may have pinned the same request.
+				if pos := collapse.PinnedUserIndex; pos != nil && *pos >= 0 && *pos <= len(originals) &&
+					i+1 < len(messages) && messages[i+1].Role == RoleUser {
+					i++
+					ordered := make([]Message, 0, len(originals)+1)
+					ordered = append(ordered, originals[:*pos]...)
+					ordered = append(ordered, messages[i])
+					originals = append(ordered, originals[*pos:]...)
+				}
 				expanding[id] = true
-				restored = append(restored, restore(collapse.Originals, byID, expanding)...)
+				restored = append(restored, restore(originals, byID, expanding)...)
 				delete(expanding, id)
 				continue
 			}

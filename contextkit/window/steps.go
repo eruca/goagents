@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/eruca/goagents/contextkit"
 )
@@ -19,51 +20,50 @@ const (
 
 // clearReasoning clears the reasoning of all but the newest keep assistant
 // messages that have any, and returns the originals of those it cleared.
-func clearReasoning(conversation []contextkit.Message, keep int) ([]contextkit.Message, []contextkit.Message) {
+func clearReasoning(conversation []contextkit.Message, keep int, offload offloadFunc) ([]contextkit.Message, error) {
 	var withReasoning []int
 	for index, msg := range conversation {
 		if msg.Role == contextkit.RoleAssistant && msg.Reasoning != "" {
 			withReasoning = append(withReasoning, index)
 		}
 	}
-	if len(withReasoning) <= keep {
-		return conversation, nil
-	}
-	out := cloneMessages(conversation)
 	var cleared []contextkit.Message
-	for _, index := range withReasoning[:len(withReasoning)-keep] {
+	for _, index := range withReasoning[:max(len(withReasoning)-keep, 0)] {
+		ref, err := offload(index)
+		if err != nil {
+			return nil, err
+		}
 		cleared = append(cleared, cloneMessage(conversation[index]))
-		out[index].Reasoning = ""
+		conversation[index].Reasoning = ""
+		conversation[index].Ref = ref
 	}
-	return out, cleared
+	return cleared, nil
 }
 
 // clearToolResults clears tool results oldest first, all but the newest
-// KeepRecentToolResults, until the conversation fits, and returns the
-// originals of those it cleared. A cleared result keeps its tool call ID,
-// so it still answers its call, and its reference, offloading its content
-// first when an OffloadStore is set.
-func (c *Compressor) clearToolResults(ctx context.Context, conversation []contextkit.Message, fits func([]contextkit.Message) bool) ([]contextkit.Message, []contextkit.Message) {
+// KeepRecentToolResults, until the conversation fits. A cleared result
+// keeps its tool call ID and its reference to the full result.
+func (c *Compressor) clearToolResults(conversation []contextkit.Message, offload offloadFunc, fits func(before, after contextkit.Message) bool) ([]contextkit.Message, error) {
 	var results []int
 	for index, msg := range conversation {
-		if msg.Role == contextkit.RoleTool && msg.Metadata[clearedKey] != true {
+		if msg.Role == contextkit.RoleTool && msg.Metadata[clearedKey] != true && !isReadBack(msg) {
 			results = append(results, index)
 		}
 	}
-	if len(results) <= c.cfg.KeepRecentToolResults {
-		return conversation, nil
-	}
-	out := cloneMessages(conversation)
 	var cleared []contextkit.Message
-	for _, index := range results[:len(results)-c.cfg.KeepRecentToolResults] {
-		original := out[index]
-		cleared = append(cleared, cloneMessage(original))
-		out[index] = clearedToolResult(original, c.offload(ctx, original))
-		if fits(out) {
+	for _, index := range results[:max(len(results)-c.cfg.KeepRecentToolResults, 0)] {
+		ref, err := offload(index)
+		if err != nil {
+			return nil, err
+		}
+		original := conversation[index]
+		cleared = append(cleared, original)
+		conversation[index] = clearedToolResult(original, ref)
+		if fits(original, conversation[index]) {
 			break
 		}
 	}
-	return out, cleared
+	return cleared, nil
 }
 
 func clearedToolResult(msg contextkit.Message, ref string) contextkit.Message {
@@ -106,48 +106,92 @@ func clearedToolResult(msg contextkit.Message, ref string) contextkit.Message {
 // it halves the longest tool result or reasoning among them until they fit
 // or nothing long is left, and returns the originals of those it shortened.
 // User messages and assistant answers are never cut.
-func truncateToFit(messages []contextkit.Message, fits func([]contextkit.Message) bool) ([]contextkit.Message, []contextkit.Message) {
-	out := cloneMessages(messages)
-	var originals []contextkit.Message
-	touched := map[int]bool{}
-	for !fits(out) {
-		index, field, longest := -1, "", minTruncatedRunes
-		for i, msg := range out {
-			if msg.Role == contextkit.RoleTool {
-				if n := len([]rune(msg.Content)); n > longest {
-					index, field, longest = i, "content", n
-				}
+func truncateToFit(ctx context.Context, messages []contextkit.Message, offload offloadFunc, fits func(before, after contextkit.Message) bool) ([]contextkit.Message, error) {
+	sizes := make([]int, len(messages))
+	for i, msg := range messages {
+		switch msg.Role {
+		case contextkit.RoleTool:
+			if !isReadBack(msg) {
+				sizes[i] = utf8.RuneCountInString(msg.Content)
 			}
-			if msg.Role == contextkit.RoleAssistant {
-				if n := len([]rune(msg.Reasoning)); n > longest {
-					index, field, longest = i, "reasoning", n
-				}
+		case contextkit.RoleAssistant:
+			sizes[i] = utf8.RuneCountInString(msg.Reasoning)
+		}
+	}
+	var originals []contextkit.Message
+	touched := make([]bool, len(messages))
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		index, longest := -1, minTruncatedRunes
+		for i, size := range sizes {
+			if size > longest {
+				index, longest = i, size
 			}
 		}
 		if index < 0 {
 			break
 		}
+		before := messages[index]
+		after := cloneMessage(before)
+		if !touched[index] {
+			ref, err := offload(index)
+			if err != nil {
+				return nil, err
+			}
+			after.Ref = ref
+		}
+		var shortened string
+		if before.Role == contextkit.RoleTool {
+			shortened = halve(before.Content, after.Ref)
+			after.Content = shortened
+		} else {
+			shortened = halve(before.Reasoning, "")
+			after.Reasoning = shortened
+		}
+		// The marker itself costs characters. Every iteration must either
+		// shorten a field strictly or remove it from further consideration.
+		size := utf8.RuneCountInString(shortened)
+		if size >= longest {
+			sizes[index] = 0
+			continue
+		}
+		sizes[index] = size
 		if !touched[index] {
 			touched[index] = true
-			originals = append(originals, cloneMessage(messages[index]))
+			originals = append(originals, before)
 		}
-		msg := &out[index]
-		if field == "content" {
-			msg.Content = halve(msg.Content)
-		} else {
-			msg.Reasoning = halve(msg.Reasoning)
+		if after.Metadata == nil {
+			after.Metadata = map[string]any{}
 		}
-		if msg.Metadata == nil {
-			msg.Metadata = map[string]any{}
+		after.Metadata[truncatedKey] = true
+		messages[index] = after
+		if fits(before, after) {
+			break
 		}
-		msg.Metadata[truncatedKey] = true
 	}
-	return out, originals
+	return originals, nil
 }
 
-func halve(text string) string {
+// halve keeps a tool reference visible even when repeated cuts would
+// otherwise split the header. Callers check the complete rendered length.
+func halve(text, ref string) string {
+	minimum := minTruncatedRunes
+	if ref != "" {
+		header, body, ok := strings.Cut(text, "\nresult=")
+		if !ok {
+			header, body = "", text
+		}
+		if !strings.Contains(header+"\n", "\nref="+ref+"\n") {
+			header += "\nref=" + ref
+		}
+		header += "\nresult="
+		text = header + body
+		minimum = max(minimum, utf8.RuneCountInString(header))
+	}
 	runes := []rune(text)
-	keep := max(len(runes)/2, minTruncatedRunes)
+	keep := max(len(runes)/2, minimum)
 	return string(runes[:keep]) + fmt.Sprintf("\n[truncated %d chars]", len(runes)-keep)
 }
 
@@ -178,12 +222,9 @@ func (c *Compressor) recordSummarizer(ok bool) {
 	}
 }
 
-// dependencyContextError returns the caller's context error when the
-// Summarizer failed because the context ended.
+// dependencyContextError preserves cancellation and deadline errors even
+// when the dependency otherwise permits a fallback.
 func dependencyContextError(ctx context.Context, err error) error {
-	if err == nil {
-		return nil
-	}
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return ctxErr
 	}

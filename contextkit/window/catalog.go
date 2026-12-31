@@ -3,6 +3,7 @@ package window
 import (
 	"fmt"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -20,29 +21,99 @@ const (
 
 var unlistedPattern = regexp.MustCompile(`^- \((\d+) earlier entries not listed\)$`)
 
-// catalog lists the dropped steps, newest last: a user or assistant message
-// by its opening words, and a tool call by its name, its arguments, and the
-// size of its result, each with the reference it can be read back by. It
-// keeps the entries of the previous summaries' catalogs and the newest
-// CatalogEntries of all, noting how many older ones it leaves out.
-func (c *Compressor) catalog(previous, dropped []contextkit.Message, assumeRefs bool, fits func(string) bool) string {
-	var entries []string
-	unlisted := 0
+// catalogIndex parses the largest possible dropped prefix once. Each
+// smaller candidate needs only its counts and its newest CatalogEntries.
+type catalogIndex struct {
+	previous, unlisted int
+	assumeRefs         bool
+	prefixes           []catalogPrefix
+	entries            []catalogEntry
+}
+
+type catalogPrefix struct{ entries, images int }
+type catalogEntry struct {
+	text    string
+	results []catalogResult
+}
+type catalogResult struct {
+	index  int
+	suffix string
+}
+
+func newCatalogIndex(previous, dropped []contextkit.Message, assumeRefs bool) *catalogIndex {
+	c := &catalogIndex{
+		assumeRefs: assumeRefs,
+		prefixes:   make([]catalogPrefix, len(dropped)+1),
+	}
+	images := 0
 	for _, msg := range previous {
+		c.previous += summaryCount(msg, droppedTotalKey, omittedPattern)
+		images += summaryCount(msg, droppedImagesKey, imagesPattern)
 		earlier, more := catalogEntries(msg.Content)
-		entries = append(entries, earlier...)
-		unlisted += more
+		for _, entry := range earlier {
+			c.entries = append(c.entries, catalogEntry{text: entry})
+		}
+		c.unlisted += more
 	}
-	entries = append(entries, droppedEntries(dropped, assumeRefs)...)
-	if len(entries) == 0 {
-		return ""
+	c.prefixes[0] = catalogPrefix{len(c.entries), images}
+	calls := map[string]int{}
+	for i, msg := range dropped {
+		switch msg.Role {
+		case contextkit.RoleUser, contextkit.RoleAssistant:
+			if text := snippet(msg.Content, catalogSnippetRunes); text != "" {
+				entry := fmt.Sprintf("- %s: %q", msg.Role, text) + refSuffix(msg, assumeRefs)
+				c.entries = append(c.entries, catalogEntry{text: entry})
+			}
+			for _, call := range msg.ToolCalls {
+				entry := "- " + call.Name
+				if args := snippet(call.Arguments, catalogArgsRunes); args != "" && args != "{}" {
+					entry += " " + args
+				}
+				if call.ID != "" {
+					calls[call.ID] = len(c.entries)
+				}
+				c.entries = append(c.entries, catalogEntry{text: entry})
+			}
+		case contextkit.RoleTool:
+			suffix := fmt.Sprintf(" → %d chars", resultChars(msg)) + refSuffix(msg, assumeRefs)
+			// A provider may reuse an ID in another turn. Bind the reply to
+			// the nearest preceding call before recording the next one.
+			if entry, ok := calls[msg.ToolCallID]; ok {
+				item := &c.entries[entry]
+				item.results = append(item.results, catalogResult{i, suffix})
+			} else {
+				name := msg.ToolName
+				if name == "" {
+					name = "tool"
+				}
+				c.entries = append(c.entries, catalogEntry{text: "- " + name + " result" + suffix})
+			}
+		}
+		images += len(msg.Images)
+		c.prefixes[i+1] = catalogPrefix{len(c.entries), images}
 	}
-	if extra := len(entries) - c.cfg.CatalogEntries; extra > 0 {
-		unlisted += extra
-		entries = entries[extra:]
+	return c
+}
+
+func (c *catalogIndex) render(count, limit int, fits func(string) bool) string {
+	end := c.prefixes[count].entries
+	start := max(0, end-limit)
+	unlisted := c.unlisted + start
+	entries := make([]string, 0, end-start)
+	for _, item := range c.entries[start:end] {
+		entry := item.text
+		// A call ID may recur across turns. Only use the last result in
+		// this candidate prefix, never a later result the window still keeps.
+		if results := item.results; len(results) > 0 {
+			next := sort.Search(len(results), func(i int) bool { return results[i].index >= count })
+			if next > 0 {
+				entry += results[next-1].suffix
+			}
+		}
+		entries = append(entries, entry)
 	}
 	for len(entries) > 0 {
-		if rendered := renderCatalog(entries, unlisted, assumeRefs); fits(rendered) {
+		if rendered := renderCatalog(entries, unlisted, c.assumeRefs); fits(rendered) {
 			return rendered
 		}
 		entries = entries[1:]
@@ -84,45 +155,6 @@ func catalogEntries(content string) ([]string, int) {
 		entries = append(entries, line)
 	}
 	return entries, unlisted
-}
-
-func droppedEntries(dropped []contextkit.Message, assumeRefs bool) []string {
-	results := map[string]contextkit.Message{}
-	for _, msg := range dropped {
-		if msg.Role == contextkit.RoleTool && msg.ToolCallID != "" {
-			results[msg.ToolCallID] = msg
-		}
-	}
-	answered := map[string]bool{}
-	var entries []string
-	for _, msg := range dropped {
-		switch msg.Role {
-		case contextkit.RoleUser, contextkit.RoleAssistant:
-			if text := snippet(msg.Content, catalogSnippetRunes); text != "" {
-				entries = append(entries, fmt.Sprintf("- %s: %q", msg.Role, text)+refSuffix(msg, assumeRefs))
-			}
-			for _, call := range msg.ToolCalls {
-				entry := "- " + call.Name
-				if args := snippet(call.Arguments, catalogArgsRunes); args != "" && args != "{}" {
-					entry += " " + args
-				}
-				if result, ok := results[call.ID]; ok {
-					answered[call.ID] = true
-					entry += fmt.Sprintf(" → %d chars", resultChars(result)) + refSuffix(result, assumeRefs)
-				}
-				entries = append(entries, entry)
-			}
-		case contextkit.RoleTool:
-			if !answered[msg.ToolCallID] {
-				name := msg.ToolName
-				if name == "" {
-					name = "tool"
-				}
-				entries = append(entries, fmt.Sprintf("- %s result → %d chars", name, resultChars(msg))+refSuffix(msg, assumeRefs))
-			}
-		}
-	}
-	return entries
 }
 
 func refSuffix(msg contextkit.Message, assumeRefs bool) string {
