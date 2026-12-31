@@ -245,7 +245,7 @@ paths:
         '404':
           $ref: '#/components/responses/ErrorResponse'
         '409':
-          description: The same agent approval checkpoint is already being processed by another request.
+          description: The checkpoint is busy, stale or missing on a subsequent pause.
           content:
             application/json:
               schema:
@@ -1045,6 +1045,9 @@ components:
       required:
         - resolutions
       properties:
+        checkpoint_id:
+          type: string
+          description: Echo the current agent_approval.checkpoint_id. Required after the first tool pause.
         resolutions:
           type: array
           minItems: 1

@@ -33,7 +33,8 @@ func (s *Server) handleApproveAgentTool(w http.ResponseWriter, r *http.Request) 
 	}
 	approval := agentApprovalFromMetadata(run.Metadata)
 	if run.Status == workflowkit.StatusWaitingApproval && approval == nil && run.ApprovalRef == "approval:"+run.ID && run.OutputRef != "" {
-		if completed := completedAgentApprovalFromMetadata(run.Metadata); completed != nil && resolutionsMatchCompletedApproval(resolutions, completed.Tools) {
+		if completed := completedAgentApprovalFromMetadata(run.Metadata); completed != nil &&
+			req.matchesCheckpoint(run, completed.CheckpointID) && !hasDeniedResolution(resolutions) && resolutionsMatchTools(resolutions, completed.Tools) {
 			writeJSON(w, http.StatusOK, workflowToResponse(run, RunModeSync))
 			return
 		}
@@ -42,12 +43,20 @@ func (s *Server) handleApproveAgentTool(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "invalid_request", errAgentApprovalNotPending.Error())
 		return
 	}
+	if !req.matchesCheckpoint(run, approval.CheckpointID) {
+		writeError(w, http.StatusConflict, "approval_conflict", "use the current agent approval checkpoint_id")
+		return
+	}
 	if hasDeniedResolution(resolutions) {
+		if !resolutionsMatchTools(resolutions, approval.Tools) {
+			writeError(w, http.StatusBadRequest, "invalid_request", "tool resolutions do not match the pending approval")
+			return
+		}
 		if err := s.agentApprovals.Reject(r.Context(), workflowID, *approval, identity.Subject); err != nil {
 			writeError(w, http.StatusConflict, "workflow_error", "agent tool approval could not be rejected")
 			return
 		}
-		updated, err := s.rejectAgentApprovalWorkflow(r.Context(), run, "agent tool approval rejected")
+		updated, err := s.rejectAgentApprovalWorkflow(r.Context(), run, approval.CheckpointID, "agent tool approval rejected")
 		if err != nil {
 			writeInternalError(w, "workflow_error", err)
 			return
@@ -100,6 +109,22 @@ func (s *Server) handleApproveAgentTool(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, workflowToResponse(updated, RunModeSync))
+}
+
+// A legacy request may omit the checkpoint only for the original pause.
+// The step record preserves that identity even after subsequent pauses
+// replace the workflow metadata and reuse the same tool call IDs.
+func (r agentApprovalRequest) matchesCheckpoint(run workflowkit.WorkflowRun, id string) bool {
+	if r.CheckpointID != "" {
+		return r.CheckpointID == id
+	}
+	for i := len(run.StepRecords) - 1; i >= 0; i-- {
+		record := run.StepRecords[i]
+		if record.Name == "agent_review" && record.Status == workflowkit.StatusWaitingApproval {
+			return record.ApprovalRef == "agent-approval:"+id
+		}
+	}
+	return false
 }
 
 func hasDeniedResolution(resolutions []agentcore.ToolApprovalResolution) bool {
@@ -169,7 +194,7 @@ func (s *Server) replacePendingAgentApproval(ctx context.Context, run workflowki
 	})
 }
 
-func (s *Server) rejectAgentApprovalWorkflow(ctx context.Context, run workflowkit.WorkflowRun, reason string) (workflowkit.WorkflowRun, error) {
+func (s *Server) rejectAgentApprovalWorkflow(ctx context.Context, run workflowkit.WorkflowRun, checkpointID, reason string) (workflowkit.WorkflowRun, error) {
 	if err := s.runs.Complete(ctx, run.AgentRunID, runkit.TerminalSummary{
 		Status:      runkit.StatusFailed,
 		AbortReason: reason,
@@ -177,7 +202,7 @@ func (s *Server) rejectAgentApprovalWorkflow(ctx context.Context, run workflowki
 		return workflowkit.WorkflowRun{}, err
 	}
 	return s.workflows.Update(ctx, run.ID, func(current workflowkit.WorkflowRun) (workflowkit.WorkflowRun, error) {
-		if current.Status != workflowkit.StatusWaitingApproval || agentApprovalFromMetadata(current.Metadata) == nil {
+		if !workflowHasPendingAgentApproval(current, checkpointID) {
 			return current, errAgentApprovalNotPending
 		}
 		clearAgentApprovalMetadata(current.Metadata)

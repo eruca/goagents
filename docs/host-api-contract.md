@@ -377,10 +377,15 @@ file, environment-variable, or SQLite key fallback.
 
 Authentication is `Authorization: Bearer <OIDC JWT>` and uses the same verified
 `sub` identity rule as final workflow approval. The request accepts only exact
-tool call identities and an allow/deny decision:
+tool call identities, a checkpoint reference and an allow/deny decision.
+Echo the current `agent_approval.checkpoint_id`. Legacy clients may omit
+it only for the original pause. Subsequent pauses require it even when
+tool IDs recur. A stale or missing required reference returns
+`409 approval_conflict` on a pending approval without consuming it.
 
 ```json
 {
+  "checkpoint_id": "opaque-id",
   "resolutions": [
     {
       "index": 0,
@@ -396,8 +401,9 @@ Callers cannot send checkpoint plaintext, tenant, definition hash, approver
 identity, lease values, or a free-form approval reason. For an allowed batch,
 the host requires an exact match before any tool runs. A mismatched decision is
 terminally failed and returns `400 invalid_request`; the tool does not run. A
-denied decision records the verified operator, never decrypts or executes the
-checkpoint, and cancels the workflow. Missing or invalid tokens return
+denial with mismatched tool identities returns `400` and preserves the pause.
+A matching denial records the verified operator and cancels the workflow
+without decrypting or executing the checkpoint. Missing or invalid tokens return
 `401 unauthorized` without changing the checkpoint.
 
 If another request has already leased the same checkpoint, the competing

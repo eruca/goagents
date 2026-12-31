@@ -796,3 +796,56 @@ func (c *testApprovalCipher) Decrypt(_ context.Context, ciphertext, aad []byte) 
 	}
 	return append([]byte(nil), ciphertext[len("test:"):]...), nil
 }
+
+func TestRepeatedToolApprovalsRequireTheCurrentCheckpoint(t *testing.T) {
+	s, err := NewServer(Config{RuntimeHome: t.TempDir(), AgentApprovalCipher: &testApprovalCipher{}, ApprovalAuthenticator: testApprovalAuthenticator{identity: ApprovalIdentity{Subject: "reviewer"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close(context.Background())
+	created := createToolApprovalWorkflow(t, s, "multiple-pauses")
+	resumer := &pendingAgainLifecycleResumer{}
+	s.agentApprovals.runner = resumer
+	post := func(id string, pending agentApprovalPendingTool, allow bool, want int) {
+		t.Helper()
+		body := map[string]any{"resolutions": []map[string]any{{"index": pending.Index, "tool_call_id": pending.ToolCallID, "tool": pending.Tool, "allowed": allow}}}
+		if id != "" {
+			body["checkpoint_id"] = id
+		}
+		rr := agentApprovalRequestForTest(t, s.Handler(), created.ID, body, "Bearer test")
+		if rr.Code != want {
+			t.Fatalf("allow=%t: status %d, want %d: %s", allow, rr.Code, want, rr.Body.String())
+		}
+	}
+	current := func() *agentApprovalResponse {
+		t.Helper()
+		run, err := s.workflows.Get(t.Context(), created.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := agentApprovalFromMetadata(run.Metadata)
+		if a == nil {
+			t.Fatal("expected pending tools")
+		}
+		return a
+	}
+	first := created.AgentApproval
+	wrong := first.Tools[0]
+	wrong.ToolCallID = "other"
+	post("", wrong, false, http.StatusBadRequest)
+	post("", first.Tools[0], true, http.StatusAccepted)
+	second := current()
+	post(second.CheckpointID, second.Tools[0], true, http.StatusAccepted)
+	third := current()
+	if second.CheckpointID == third.CheckpointID || second.Tools[0] != third.Tools[0] {
+		t.Fatal("test requires reused tool identity across distinct checkpoints")
+	}
+	for _, allow := range []bool{false, true} {
+		post(second.CheckpointID, second.Tools[0], allow, http.StatusConflict)
+		post("", second.Tools[0], allow, http.StatusConflict)
+	}
+	if current().CheckpointID != third.CheckpointID || resumer.calls.Load() != 2 {
+		t.Fatal("stale decision changed the third pause")
+	}
+	post(third.CheckpointID, third.Tools[0], false, http.StatusOK)
+}
