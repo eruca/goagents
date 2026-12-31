@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/eruca/goagents/goagent/ports"
 	"github.com/eruca/goagents/goagent/tools"
@@ -125,9 +126,9 @@ func (s ThinkStage) call(ctx context.Context, state *RunState) (*ports.ChatRespo
 func requestChars(messages []ports.ChatMessage) int {
 	total := 0
 	for _, msg := range messages {
-		total += len(msg.Content) + len(msg.Reasoning)
+		total += utf8.RuneCountInString(msg.Content) + utf8.RuneCountInString(msg.Reasoning)
 		for _, call := range msg.ToolCalls {
-			total += len(call.Name) + len(call.Input)
+			total += utf8.RuneCountInString(call.Name) + utf8.RuneCount(call.Input)
 		}
 	}
 	return total

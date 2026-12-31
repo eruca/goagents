@@ -139,3 +139,16 @@ func TestContextOverflowWithoutProjectorEndsTheRun(t *testing.T) {
 		t.Fatalf("calls = %v", llm.sizes)
 	}
 }
+
+func TestRequestCharsCountsUnicodeThroughoutTheRequest(t *testing.T) {
+	input := `{"项目":"` + strings.Repeat("中A🧪", 100) + `"}`
+	messages := []ports.ChatMessage{
+		{Role: "system", Content: "提示"},
+		{Role: "assistant", Content: "答A", Reasoning: "推理🧠",
+			ToolCalls: []ports.ToolCall{{Name: "分析", Input: []byte(input)}}},
+	}
+	want := len([]rune("提示答A推理🧠分析" + input))
+	if got := requestChars(messages); got != want {
+		t.Fatalf("request size = %d, want %d characters", got, want)
+	}
+}

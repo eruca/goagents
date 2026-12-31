@@ -78,8 +78,11 @@ compressions and takes at most a tenth of the budget, so a small budget keeps
 conversation instead of a list of what it dropped.
 
 An `Archive` (`contextkit.Archive`: `Offload`, `Read`, `Search`) set as
-`Offload` keeps everything compression removes: truncated and cleared tool
-results, cleared reasoning, and dropped steps. `contextkit/archive.Memory` is
+`Offload` receives originals before truncation, clearing or dropping. This is
+best effort. `Result.Metadata["contextkit.offload_failures"]` counts failed
+writes. For a complete audit, check that value before accepting a projection
+and retain the source messages. The projector avoids caching a projection
+with failed writes. `contextkit/archive.Memory` is
 a process-local implementation with bounded scopes and a lexical, IDF-weighted
 search over words and Chinese/Japanese bigrams. Archives are scoped by
 `contextkit.WithArchiveScope`, so one conversation never reads another's
@@ -159,10 +162,18 @@ step alone is too large it is kept anyway and `Result.OverBudget` is set.
 The summary counts against the budget, and `Result.OverBudget` reports
 whether the whole projection, summary included, exceeds it. Without a
 `Summarizer` the window leaves room for the placeholder it writes; the
-placeholder names at most the five latest dropped message IDs. With a
+placeholder lists recent dropped entries. With a
 `Summarizer`, `Config.SummaryReserve` (default: a fifth of each budget limit)
 is kept for the summary, passed to the summarizer as
 `SummarizeRequest.SummaryBudget`, and a longer summary is truncated to fit.
+For a token-only budget, if the counter prices a nonempty generated system
+placeholder at zero, the window skips the implicit reserve and half-window
+target. Explicit `SummaryReserve` and `CompactTarget` remain effective.
+Use an explicit reserve if actual summaries can cost more than the probe.
+
+A deep collapse crossing a retained user message records `PinnedUserIndex`
+to restore the original order. Old collapses without this field still use
+prefix restoration. Keep the original history if an old reader may be used.
 
 `CharLen` counts a message's content and its tool calls' names and arguments.
 
@@ -344,12 +355,12 @@ agent, err := agentcore.NewAgent(agentcore.WithContextProjector(projector), ...)
 - When the provider rejects a call as too long for the model's context window
   (`ports.ErrContextTooLong`), goagent projects again with the request's
   `Overflow` set and retries, at most twice. The projector compresses to 70%
-  of the rejected request's characters and keeps that as a character limit
-  for the conversation (by `Scope`; one shared limit without it), so later
-  calls stay under it instead of overflowing again. Limits only go down, and
-  the projection metadata reports one in use as `contextkit.overflow_limit`.
-  The limit replaces the compressor's own budget for that conversation; with
-  `UseAgentBudget` the agent's token budget still applies beside it.
+  of the rejected request's Unicode character count. An empty `Scope` limits
+  just that retry. To reuse a learned limit, bind `Scope` to the tenant,
+  session and model window. Learned limits only decrease. The projector
+  preserves any stricter limits exposed by the compressor's `Budget()` and
+  the agent token limit when `UseAgentBudget` is enabled. Metadata reports
+  the applied character limit as `contextkit.overflow_limit`.
 
 For large tools such as OCR or retrieval, pair `contextkit` with bounded tool
 results:

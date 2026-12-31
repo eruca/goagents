@@ -26,7 +26,7 @@ type ContextOverflow struct {
 	// Attempt counts the rejections of this model call, from 1.
 	Attempt int
 	// RejectedChars is the size of the rejected request's messages: the
-	// characters of their content, reasoning and tool call arguments, system
+	// runes in their content, reasoning, tool names and arguments, system
 	// prompt included.
 	RejectedChars int
 }
