@@ -2,18 +2,23 @@ package agentcore
 
 import (
 	"context"
-	"github.com/eruca/goagents/goagent/ports"
 	"sync"
+	"sync/atomic"
+
+	"github.com/eruca/goagents/goagent/ports"
 )
 
 const runStreamBuffer = 64
 
 type RunStream struct {
 	Events      <-chan RunStreamEvent
-	done        <-chan runStreamDone
+	done        chan struct{}
+	result      *RunResult
+	err         error
+	dropped     atomic.Uint64
 	discard     chan struct{}
 	discardOnce sync.Once
-	relayDone   <-chan struct{}
+	relayDone   chan struct{}
 }
 
 // RunStreamEvent carries one of: a run Event, a ModelDelta of streamed model
@@ -41,29 +46,33 @@ type ModelDelta struct {
 	ToolCall  *ports.ToolCallDelta
 }
 
-type runStreamDone struct {
-	result *RunResult
-	err    error
+// WithStreamQueueLimit caps the number of ordinary public events waiting in
+// the relay. At capacity, new events (including deltas) are dropped until the
+// consumer catches up. The terminal event, Wait result and configured sink are
+// unaffected. A nonpositive limit preserves the default lossless FIFO queue.
+func WithStreamQueueLimit(limit int) Option {
+	return func(a *Agent) { a.streamQueueLimit = limit }
 }
 
 func (a *Agent) Stream(ctx context.Context, req RunRequest) *RunStream {
 	events := make(chan RunStreamEvent)
-	pending := make(chan RunStreamEvent, runStreamBuffer)
-	done := make(chan runStreamDone, 1)
-	discard := make(chan struct{})
-	relayDone := make(chan struct{})
+	buffer := runStreamBuffer
+	if a.streamQueueLimit > 0 {
+		buffer = 0 // Only the bounded relay may hold queued events.
+	}
+	pending := make(chan RunStreamEvent, buffer)
 	stream := &RunStream{
 		Events:    events,
-		done:      done,
-		discard:   discard,
-		relayDone: relayDone,
+		done:      make(chan struct{}),
+		discard:   make(chan struct{}),
+		relayDone: make(chan struct{}),
 	}
 	sink := streamEventSink{
 		events: pending,
 		next:   a.eventSink,
 	}
 
-	go relayRunStreamEvents(pending, events, discard, relayDone)
+	go stream.relayRunStreamEvents(pending, events, a.streamQueueLimit)
 	go func() {
 		defer close(pending)
 		onDelta := func(delta ModelDelta) {
@@ -71,15 +80,22 @@ func (a *Agent) Stream(ctx context.Context, req RunRequest) *RunStream {
 		}
 		result, err := a.runWithEventSink(ctx, req, true, sink, onDelta)
 		sendRunStreamEvent(pending, RunStreamEvent{Result: result, Error: err, Done: true})
-		done <- runStreamDone{result: result, err: err}
 	}()
 
 	return stream
 }
 
+// Wait returns the same result and error to all callers. It is safe to
+// call concurrently and does not require the public events to be drained.
 func (s *RunStream) Wait() (*RunResult, error) {
-	done := <-s.done
-	return done.result, done.err
+	<-s.done
+	return s.result, s.err
+}
+
+// DroppedEvents reports events lost to WithStreamQueueLimit. After Wait the
+// count is final. Intentional discard via DiscardEvents is not counted.
+func (s *RunStream) DroppedEvents() uint64 {
+	return s.dropped.Load()
 }
 
 // DiscardEvents stops public event delivery without canceling the Agent run.
@@ -110,30 +126,17 @@ func sendRunStreamEvent(events chan<- RunStreamEvent, event RunStreamEvent) {
 // relayRunStreamEvents decouples execution from the public stream consumer.
 // It preserves FIFO delivery while a consumer is active. After discard it
 // clears queued events but keeps draining pending so the Agent cannot block.
-func relayRunStreamEvents(
-	pending <-chan RunStreamEvent,
-	events chan<- RunStreamEvent,
-	discard <-chan struct{},
-	relayDone chan<- struct{},
-) {
-	eventsOpen := true
+func (s *RunStream) relayRunStreamEvents(pending <-chan RunStreamEvent, events chan<- RunStreamEvent, limit int) {
+	defer close(s.relayDone)
 	defer func() {
-		if eventsOpen {
+		if events != nil {
 			close(events)
 		}
-		close(relayDone)
 	}()
 
+	discard := s.discard
 	queue := make([]RunStreamEvent, 0, runStreamBuffer)
-	discarding := false
-	for pending != nil || (!discarding && len(queue) > 0) {
-		if discarding {
-			if _, ok := <-pending; !ok {
-				pending = nil
-			}
-			continue
-		}
-
+	for pending != nil || len(queue) > 0 {
 		var output chan<- RunStreamEvent
 		var next RunStreamEvent
 		if len(queue) > 0 {
@@ -143,14 +146,24 @@ func relayRunStreamEvents(
 
 		select {
 		case <-discard:
-			clear(queue)
 			queue = nil
-			discarding = true
 			close(events)
-			eventsOpen = false
+			events, discard = nil, nil
 		case event, ok := <-pending:
 			if !ok {
 				pending = nil
+				continue
+			}
+			if event.Done {
+				// All drops are accounted for before any waiter is released.
+				s.result, s.err = event.Result, event.Error
+				close(s.done)
+			}
+			if events == nil {
+				continue
+			}
+			if !event.Done && limit > 0 && len(queue) >= limit {
+				s.dropped.Add(1)
 				continue
 			}
 			queue = append(queue, event)
