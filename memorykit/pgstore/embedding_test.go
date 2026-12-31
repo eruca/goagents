@@ -21,7 +21,7 @@ const (
 )
 
 func TestEmbeddingPendingPutCorrectAndErase(t *testing.T) {
-	store := openIsolatedStore(t)
+	store := openIsolatedSchemaStore(t)
 	now := time.Date(2026, 7, 21, 13, 0, 0, 0, time.UTC)
 	scope := memorykit.Scope{TenantID: conformanceTenantID, SubjectType: memorykit.SubjectProject, SubjectID: "project-embedding"}
 	active := queryCreateRequest(embeddingIDActive, scope, memorykit.StatusActive, "embedding.active", "active content", now, 70)
@@ -100,7 +100,7 @@ func TestEmbeddingPendingPutCorrectAndErase(t *testing.T) {
 }
 
 func TestEmbeddingValidationAndDefensiveCopies(t *testing.T) {
-	store := openIsolatedStore(t)
+	store := openIsolatedSchemaStore(t)
 	now := time.Date(2026, 7, 21, 14, 0, 0, 0, time.UTC)
 	scope := memorykit.Scope{TenantID: conformanceTenantID, SubjectType: memorykit.SubjectProject, SubjectID: "project-embedding-validation"}
 	request := queryCreateRequest(embeddingIDActive, scope, memorykit.StatusActive, "embedding.active", "active content", now, 70)
@@ -176,7 +176,7 @@ func (vector *vectorScanner) Scan(src any) error {
 }
 
 func TestVectorRecallSkipsStoredZeroNormEmbeddings(t *testing.T) {
-	store := openIsolatedStore(t)
+	store := openIsolatedSchemaStore(t)
 	now := time.Date(2026, 7, 21, 13, 0, 0, 0, time.UTC)
 	scope := memorykit.Scope{TenantID: conformanceTenantID, SubjectType: memorykit.SubjectProject, SubjectID: "project-zero-norm"}
 	good := queryCreateRequest("62000000-0000-4000-8000-000000000011", scope, memorykit.StatusActive, "embedding.good", "good content", now, 70)
@@ -213,7 +213,7 @@ func TestVectorRecallSkipsStoredZeroNormEmbeddings(t *testing.T) {
 	}
 }
 func TestStoreCountsPendingEmbeddings(t *testing.T) {
-	store := openIsolatedStore(t)
+	store := openIsolatedSchemaStore(t)
 	ctx := context.Background()
 	now := time.Date(2026, 7, 27, 13, 0, 0, 0, time.UTC)
 	// The backlog is global; other tenants' rows in a shared test database
@@ -296,7 +296,7 @@ func postgresPendingEmbeddingCount(t *testing.T, store *Store) int64 {
 }
 
 func TestCountPendingEmbeddingsRejectsForeignProfile(t *testing.T) {
-	store := openIsolatedStore(t)
+	store := openIsolatedSchemaStore(t)
 	_, err := store.CountPendingEmbeddings(context.Background(), memorykit.EmbeddingBacklogQuery{ProfileID: "other-profile"})
 	if !errors.Is(err, memorykit.ErrInvalidMemory) {
 		t.Fatalf("CountPendingEmbeddings(other profile) = %v, want ErrInvalidMemory", err)

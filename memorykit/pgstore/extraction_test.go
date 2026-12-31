@@ -24,7 +24,7 @@ func TestExtractionMigrationHasClaimableQueueIndex(t *testing.T) {
 }
 
 func TestExtractionJobEnqueueIsIdempotentByID(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("81111111-1111-4111-8111-111111111111")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -48,7 +48,7 @@ func TestExtractionJobEnqueueIsIdempotentByID(t *testing.T) {
 }
 
 func TestExtractionJobRejectsOversizedDerivedActorAndLeaseOverflow(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("81222222-2222-4222-8222-222222222222")
 	job.ExtractorID = strings.Repeat("e", validConfig().Limits.MaxMetadataRunes-len("extractor:")+1)
 	if err := store.EnqueueExtraction(context.Background(), job); !errors.Is(err, memorykit.ErrInvalidMemory) {
@@ -83,7 +83,7 @@ func TestExtractionJobRejectsOversizedDerivedActorAndLeaseOverflow(t *testing.T)
 }
 
 func TestExtractionJobConcurrentClaimHasOneLeaseOwner(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("82222222-2222-4222-8222-222222222222")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestExtractionJobConcurrentClaimHasOneLeaseOwner(t *testing.T) {
 }
 
 func TestExtractionJobActiveLeaseIsSkippedAndExpiredLeaseIsReclaimed(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("83333333-3333-4333-8333-333333333333")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -148,7 +148,7 @@ func TestExtractionJobActiveLeaseIsSkippedAndExpiredLeaseIsReclaimed(t *testing.
 }
 
 func TestExtractionJobWrongOwnerCannotCompleteOrFail(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("84444444-4444-4444-8444-444444444444")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -180,7 +180,7 @@ func TestExtractionJobLeaseFencingRejectsExpiredAndStaleAttemptForSameWorker(t *
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			store := openExtractionStore(t)
+			store := openIsolatedSchemaStore(t)
 			job := extractionJobFixture(test.id)
 			if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 				t.Fatal(err)
@@ -208,7 +208,7 @@ func TestExtractionJobLeaseFencingRejectsExpiredAndStaleAttemptForSameWorker(t *
 }
 
 func TestExtractionJobFailureRetriesThenScrubsTerminalSource(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("85555555-5555-4555-8555-555555555555")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -244,7 +244,7 @@ func TestExtractionJobFailureRetriesThenScrubsTerminalSource(t *testing.T) {
 }
 
 func TestExtractionJobExpiredFinalLeaseBecomesScrubbedTombstone(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("86666666-6666-4666-8666-666666666666")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -263,7 +263,7 @@ func TestExtractionJobExpiredFinalLeaseBecomesScrubbedTombstone(t *testing.T) {
 }
 
 func TestExtractionJobCompletionKeepsScrubbedIdempotencyTombstone(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("87777777-7777-4777-8777-777777777777")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -294,7 +294,7 @@ func TestExtractionJobCompletionKeepsScrubbedIdempotencyTombstone(t *testing.T) 
 }
 
 func TestExtractionJobRejectsRawFailureText(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("88888888-8888-4888-8888-888888888888")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -313,7 +313,7 @@ func TestExtractionJobRejectsRawFailureText(t *testing.T) {
 }
 
 func TestExtractionJobOperationsPreserveCancellation(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	job := extractionJobFixture("89999999-9999-4999-8999-999999999999")
@@ -341,7 +341,7 @@ func TestExtractionJobOperationsPreserveCancellation(t *testing.T) {
 }
 
 func TestExtractionWorkerWithPostgreSQLCreatesOnlyCandidate(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("8aaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -380,7 +380,7 @@ func TestExtractionWorkerWithPostgreSQLCreatesOnlyCandidate(t *testing.T) {
 }
 
 func TestExtractionWorkerExpiredLeaseCannotUseOldTimeToFailPostgreSQL(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	job := extractionJobFixture("8bbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
 		t.Fatal(err)
@@ -419,7 +419,7 @@ func TestExtractionWorkerExpiredLeaseCannotUseOldTimeToFailPostgreSQL(t *testing
 }
 
 func TestExtractionWorkerRetryReusesCandidateWithoutDuplicateRevision(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	jobs := &failFirstCompletionStore{Store: store}
 	job := extractionJobFixture("8ddddddd-dddd-4ddd-8ddd-dddddddddddd")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
@@ -479,7 +479,7 @@ func TestExtractionWorkerRetryReusesCandidateWithoutDuplicateRevision(t *testing
 }
 
 func TestExtractionWorkerRetryWithDefaultedValidFromCompletes(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	jobs := &failFirstCompletionStore{Store: store}
 	job := extractionJobFixture("8eeeeeee-eeee-4eee-8eee-eeeeeeeeeeee")
 	if err := store.EnqueueExtraction(context.Background(), job); err != nil {
@@ -540,7 +540,7 @@ func TestExtractionWorkerRetryWithDefaultedValidFromCompletes(t *testing.T) {
 }
 
 func TestProjectTrustedPostgreSQLReplayHasOneRevision(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	now := time.Date(2026, 7, 21, 10, 0, 0, 0, time.UTC)
 	projection := memorykit.TrustedProjection{EventID: "approved-event-1", Create: memorykit.CreateRequest{
 		ID: "8ccccccc-cccc-4ccc-8ccc-cccccccccccc", Scope: extractionScope(),
@@ -570,7 +570,7 @@ func TestProjectTrustedPostgreSQLReplayHasOneRevision(t *testing.T) {
 }
 
 func TestProjectTrustedRejectsReplayAfterForget(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	now := time.Date(2026, 7, 21, 10, 30, 0, 0, time.UTC)
 	projection := memorykit.TrustedProjection{EventID: "approved-event-forget", Create: memorykit.CreateRequest{
 		ID: "8fffffff-ffff-4fff-8fff-ffffffffffff", Scope: extractionScope(),
@@ -606,26 +606,6 @@ func extractionJobFixture(id string) memorykit.ExtractionJob {
 
 func extractionScope() memorykit.Scope {
 	return memorykit.Scope{TenantID: extractionTenantID, SubjectType: memorykit.SubjectProject, SubjectID: "project-1"}
-}
-
-func openExtractionStore(t *testing.T) *Store {
-	t.Helper()
-	store := openTestStore(t)
-	cleanupExtractionTenant(t, store)
-	t.Cleanup(func() { cleanupExtractionTenant(t, store) })
-	return store
-}
-
-func cleanupExtractionTenant(t *testing.T, store *Store) {
-	t.Helper()
-	if _, err := store.db.ExecContext(context.Background(),
-		"DELETE FROM memory_extraction_jobs WHERE tenant_id = $1", extractionTenantID); err != nil {
-		t.Fatalf("cleanup extraction jobs: %v", err)
-	}
-	if _, err := store.db.ExecContext(context.Background(),
-		"DELETE FROM memories WHERE tenant_id = $1", extractionTenantID); err != nil {
-		t.Fatalf("cleanup extraction memories: %v", err)
-	}
 }
 
 func extractionJobState(t *testing.T, store *Store, id string) (memorykit.ExtractionJobStatus, int, memorykit.Source, string) {
@@ -698,7 +678,7 @@ func TestExtractionRetryDelayDoublesUpToTheCeiling(t *testing.T) {
 }
 
 func TestStoreCountsPendingExtractions(t *testing.T) {
-	store := openExtractionStore(t)
+	store := openIsolatedSchemaStore(t)
 	ctx := context.Background()
 	queryNow := time.Date(2026, 7, 27, 14, 0, 0, 0, time.UTC)
 	query := memorykit.ExtractionBacklogQuery{Now: queryNow, MaxAttempts: 3}
