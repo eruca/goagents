@@ -11,6 +11,10 @@ run() {
 
 check_layout() {
   printf '\n==> checking single-module layout\n'
+  if [[ -f host-api ]] && git ls-files --error-unmatch -- host-api &>/dev/null; then
+    echo "Do not track host-api binaries. Build with go build -o dist/host-api ./examples/host-api" >&2
+    exit 1
+  fi
   local nested
   nested="$(find . -path ./worktrees -prune -o -path '*/testdata' -prune -o -name go.mod -print | grep -v '^\./go\.mod$' || true)"
   if [[ -n "$nested" ]]; then

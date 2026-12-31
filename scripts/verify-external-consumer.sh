@@ -36,7 +36,7 @@ if [[ -z "$published_version" ]]; then
   mkdir -p "$proxy" "$stage"
   # Tracked and untracked-but-not-ignored files: what a commit of this tree would publish.
   (cd "$repo_root" && git ls-files -z --cached --others --exclude-standard) |
-    (cd "$repo_root" && xargs -0 -I{} sh -c 'test -f "$1" && mkdir -p "$2/$(dirname "$1")" && cp "$1" "$2/$1"' _ {} "$stage")
+    (cd "$repo_root" && xargs -0 -I{} sh -c 'if test -f "$1"; then mkdir -p "$2/$(dirname "$1")" && cp "$1" "$2/$1"; fi' _ {} "$stage")
   cp "$repo_root/go.mod" "$proxy/$version.mod"
   printf '%s\n' "$version" >"$proxy/list"
   printf '{"Version":"%s","Time":"2026-01-01T00:00:00Z"}\n' "$version" >"$proxy/$version.info"
