@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"strings"
 	"time"
 )
 
@@ -38,8 +40,14 @@ type StepResult struct {
 // by QueueRecoveryStore.FailExpiredRunning once their lease expires.
 type Executor struct {
 	store       Store
-	steps       []Step
+	steps       []executorStep
+	stepErr     error
 	retryPolicy RetryPolicy
+}
+
+type executorStep struct {
+	name string
+	Step
 }
 
 type Approval struct {
@@ -60,62 +68,130 @@ func WithRetryPolicy(policy RetryPolicy) Option {
 }
 
 func NewExecutor(store Store, steps []Step, options ...Option) *Executor {
-	executor := &Executor{
-		store: store,
-		steps: append([]Step(nil), steps...),
-	}
+	executor := &Executor{store: store}
+	executor.steps, executor.stepErr = prepareSteps(steps)
 	for _, option := range options {
 		option(executor)
 	}
 	return executor
 }
 
+// Persisted step names identify completed steps across retries and approvals.
+// Capture each name once so execution uses the same names we validated.
+func prepareSteps(steps []Step) ([]executorStep, error) {
+	seen := make(map[string]bool, len(steps))
+	prepared := make([]executorStep, 0, len(steps))
+	for i, step := range steps {
+		value := reflect.ValueOf(step)
+		switch value.Kind() {
+		case reflect.Invalid, reflect.Ptr, reflect.Func, reflect.Map, reflect.Chan, reflect.Slice:
+			if !value.IsValid() || value.IsNil() {
+				return nil, fmt.Errorf("%w: step %d is nil", ErrInvalidStep, i)
+			}
+		}
+		name := step.Name()
+		if strings.TrimSpace(name) == "" {
+			return nil, fmt.Errorf("%w: step %d has no name", ErrInvalidStep, i)
+		}
+		if seen[name] {
+			return nil, fmt.Errorf("%w: duplicate name %q", ErrInvalidStep, name)
+		}
+		seen[name] = true
+		prepared = append(prepared, executorStep{name: name, Step: step})
+	}
+	return prepared, nil
+}
+
+// Run executes the stored pending run, or starts run if its ID does not exist.
 func (e *Executor) Run(ctx context.Context, run WorkflowRun) (WorkflowRun, error) {
+	return e.run(ctx, run, false)
+}
+
+// RunNew atomically inserts a running workflow before executing any steps.
+// It requires CreateStore and returns ErrRunExists even for a pending duplicate.
+func (e *Executor) RunNew(ctx context.Context, run WorkflowRun) (WorkflowRun, error) {
+	return e.run(ctx, run, true)
+}
+
+func (e *Executor) run(ctx context.Context, run WorkflowRun, newOnly bool) (WorkflowRun, error) {
+	if e.stepErr != nil {
+		return run, e.stepErr
+	}
 	if run.Status == "" {
 		run.Status = StatusPending
 	}
 	if run.Status != StatusPending {
 		return run, InvalidTransitionError{From: run.Status, To: StatusRunning, Op: "run"}
 	}
-	started, err := e.start(ctx, run)
-	if err != nil {
-		return started, err
+	if !newOnly && e.store != nil {
+		started, err := e.start(ctx, run)
+		if err == nil {
+			return e.runFrom(ctx, started)
+		}
+		if !errors.Is(err, ErrRunNotFound) {
+			return started, err
+		}
 	}
-	return e.runFrom(ctx, started)
-}
-
-// start moves a pending run to running. A stored run must still be pending
-// and held by the same lease owner, so two workers cannot both start it.
-func (e *Executor) start(ctx context.Context, run WorkflowRun) (WorkflowRun, error) {
+	creator, ok := e.store.(CreateStore)
+	if newOnly && !ok {
+		return run, ErrCreateStoreRequired
+	}
+	// A claim is valid only against an existing row. Never resurrect a
+	// missing queue entry from a worker's copy.
+	if run.LeaseOwner != "" && (e.store != nil || !run.LeaseUntil.After(e.now())) {
+		return run, runPreemptedError(run)
+	}
+	if run.NextAttemptAt.After(e.now()) {
+		return run, ErrNoRunnableWorkflow
+	}
 	run.Status = StatusRunning
 	run.NextAttemptAt = time.Time{}
-	if e.store == nil {
-		return run, nil
+	if ok {
+		if err := creator.Create(ctx, run); err != nil {
+			return run, err
+		}
+	} else if e.store != nil {
+		if err := e.store.Save(ctx, run); err != nil {
+			return run, err
+		}
 	}
+	return e.runFrom(ctx, run)
+}
+
+func (e *Executor) now() time.Time {
+	if clock, ok := e.store.(interface{ workflowNow() time.Time }); ok {
+		return clock.workflowNow()
+	}
+	return time.Now()
+}
+
+func (e *Executor) ownsClaim(current, expected WorkflowRun) bool {
+	if current.LeaseOwner != expected.LeaseOwner {
+		return false
+	}
+	return current.LeaseOwner == "" ||
+		(current.LeaseUntil.After(e.now()) && current.UpdatedAt.Equal(expected.UpdatedAt))
+}
+
+// The caller only identifies a run and its claim. Input, progress and retry
+// state come from the row locked by Update, never from the caller's snapshot.
+func (e *Executor) start(ctx context.Context, run WorkflowRun) (WorkflowRun, error) {
 	observed := run
 	started, err := e.store.Update(ctx, run.ID, func(current WorkflowRun) (WorkflowRun, error) {
 		observed = current
 		if current.Status != StatusPending {
 			return current, InvalidTransitionError{From: current.Status, To: StatusRunning, Op: "run"}
 		}
-		if current.LeaseOwner != run.LeaseOwner {
+		if !e.ownsClaim(current, run) {
 			return current, runPreemptedError(current)
 		}
-		run.LeaseOwner = current.LeaseOwner
-		run.LeaseUntil = current.LeaseUntil
-		run.CreatedAt = current.CreatedAt
-		return run, nil
+		if current.NextAttemptAt.After(e.now()) {
+			return current, ErrNoRunnableWorkflow
+		}
+		current.Status = StatusRunning
+		current.NextAttemptAt = time.Time{}
+		return current, nil
 	})
-	if errors.Is(err, ErrRunNotFound) {
-		create := e.store.Save
-		if creator, ok := e.store.(CreateStore); ok {
-			create = creator.Create
-		}
-		if err := create(ctx, run); err != nil {
-			return run, err
-		}
-		return run, nil
-	}
 	if err != nil {
 		return observed, err
 	}
@@ -127,7 +203,20 @@ func (e *Executor) Continue(ctx context.Context, id string) (WorkflowRun, error)
 }
 
 func (e *Executor) Approve(ctx context.Context, id string, approval Approval) (WorkflowRun, error) {
+	return e.approve(ctx, id, approval, nil)
+}
+
+// ApproveOutput binds the decision to the output the host reviewed. The
+// reference and approval are checked together under the same store update.
+func (e *Executor) ApproveOutput(ctx context.Context, id, outputRef string, approval Approval) (WorkflowRun, error) {
+	return e.approve(ctx, id, approval, &outputRef)
+}
+
+func (e *Executor) approve(ctx context.Context, id string, approval Approval, outputRef *string) (WorkflowRun, error) {
 	return e.resumeWaiting(ctx, id, "approve", func(run *WorkflowRun) error {
+		if outputRef != nil && *outputRef != run.OutputRef {
+			return ErrApprovalMismatch
+		}
 		if approval.ApprovalRef != "" && approval.ApprovalRef != run.ApprovalRef {
 			return fmt.Errorf("%w: workflow %s waits on %q, approval names %q", ErrApprovalMismatch, run.ID, run.ApprovalRef, approval.ApprovalRef)
 		}
@@ -152,6 +241,9 @@ func (e *Executor) Approve(ctx context.Context, id string, approval Approval) (W
 // belongs to a worker that may be gone, and keeping it would let
 // FailExpiredRunning fail the run in the middle of a step.
 func (e *Executor) resumeWaiting(ctx context.Context, id string, op string, apply func(*WorkflowRun) error) (WorkflowRun, error) {
+	if e.stepErr != nil {
+		return WorkflowRun{}, e.stepErr
+	}
 	if e.store == nil {
 		return WorkflowRun{}, ErrRunNotFound
 	}
@@ -200,12 +292,16 @@ func (e *Executor) Cancel(ctx context.Context, id string, reason string) (Workfl
 }
 
 func (e *Executor) runFrom(ctx context.Context, run WorkflowRun) (WorkflowRun, error) {
-	for _, step := range e.steps {
-		if stepCompleted(run, step.Name()) {
+	last := len(e.steps) - 1
+	for last >= 0 && stepCompleted(run, e.steps[last].name) {
+		last--
+	}
+	for i, step := range e.steps {
+		if stepCompleted(run, step.name) {
 			continue
 		}
-		run.CurrentStep = step.Name()
-		if err := e.save(ctx, run); err != nil {
+		run.CurrentStep = step.name
+		if err := e.save(ctx, &run); err != nil {
 			return run, err
 		}
 		result, yielded, err := e.runStepWithRetry(ctx, step, &run)
@@ -223,16 +319,19 @@ func (e *Executor) runFrom(ctx context.Context, run WorkflowRun) (WorkflowRun, e
 			run.Error = err.Error()
 			// After cancellation the caller owns finalization, so a save
 			// rejected by the cancelled context is expected and not reported.
-			if saveErr := e.save(ctx, run); saveErr != nil && ctx.Err() == nil {
+			if saveErr := e.save(ctx, &run); saveErr != nil && ctx.Err() == nil {
 				return run, errors.Join(err, saveErr)
 			}
 			return run, err
 		}
 		applyStepResult(&run, result)
 		if !isFailedOrCancelled(run.Status) {
-			markStepCompleted(&run, step.Name())
+			markStepCompleted(&run, step.name)
 		}
-		if err := e.save(ctx, run); err != nil {
+		if i == last && run.Status == StatusRunning {
+			run.Status = StatusSucceeded
+		}
+		if err := e.save(ctx, &run); err != nil {
 			return run, err
 		}
 		if isTerminalOrWaiting(run.Status) {
@@ -241,7 +340,7 @@ func (e *Executor) runFrom(ctx context.Context, run WorkflowRun) (WorkflowRun, e
 	}
 
 	run.Status = StatusSucceeded
-	if err := e.save(ctx, run); err != nil {
+	if err := e.save(ctx, &run); err != nil {
 		return run, err
 	}
 	return run, nil
@@ -252,18 +351,18 @@ func (e *Executor) runFrom(ctx context.Context, run WorkflowRun) (WorkflowRun, e
 // has a lease owner) yields instead of sleeping: it goes back to pending with
 // NextAttemptAt set and yielded is true, so the worker can release its lease
 // and serve other runs until the retry is due. Unleased runs wait in-process.
-func (e *Executor) runStepWithRetry(ctx context.Context, step Step, run *WorkflowRun) (result StepResult, yielded bool, err error) {
+func (e *Executor) runStepWithRetry(ctx context.Context, step executorStep, run *WorkflowRun) (result StepResult, yielded bool, err error) {
 	maxAttempts := max(e.retryPolicy.MaxAttempts, 1)
 	for {
-		recordStepAttempt(run, step.Name())
+		recordStepAttempt(run, step.name)
 		run.NextAttemptAt = time.Time{}
 		record := StepRecord{
-			Name:      step.Name(),
+			Name:      step.name,
 			Status:    StatusRunning,
-			Attempt:   run.StepAttempts[step.Name()],
+			Attempt:   run.StepAttempts[step.name],
 			StartedAt: time.Now(),
 		}
-		if err := e.save(ctx, *run); err != nil {
+		if err := e.save(ctx, run); err != nil {
 			return StepResult{}, false, err
 		}
 		result, err := step.Run(ctx, cloneRun(*run))
@@ -274,9 +373,8 @@ func (e *Executor) runStepWithRetry(ctx context.Context, step Step, run *Workflo
 			finishStepRecord(&record, result, "")
 			run.StepRecords = append(run.StepRecords, record)
 			run.StepRetries = 0
-			if err := e.save(ctx, *run); err != nil {
-				return StepResult{}, false, err
-			}
+			// runFrom commits this record together with the output, completion
+			// marker and next state, including a wait for approval.
 			return result, false, nil
 		}
 		failedResult := result
@@ -288,7 +386,7 @@ func (e *Executor) runStepWithRetry(ctx context.Context, step Step, run *Workflo
 		retryable := IsTransient(err) && !errors.Is(err, ErrInvalidStatus) && run.StepRetries+1 < maxAttempts
 		if !retryable {
 			run.StepRetries = 0
-			if err := e.save(ctx, *run); err != nil {
+			if err := e.save(ctx, run); err != nil {
 				return StepResult{}, false, err
 			}
 			return failedResult, false, err
@@ -297,13 +395,13 @@ func (e *Executor) runStepWithRetry(ctx context.Context, step Step, run *Workflo
 		delay := e.retryPolicy.Backoff(run.StepRetries)
 		if run.LeaseOwner != "" && delay > 0 {
 			run.Status = StatusPending
-			run.NextAttemptAt = time.Now().Add(delay)
-			if err := e.save(ctx, *run); err != nil {
+			run.NextAttemptAt = e.now().Add(delay)
+			if err := e.save(ctx, run); err != nil {
 				return StepResult{}, false, err
 			}
 			return StepResult{}, true, nil
 		}
-		if err := e.save(ctx, *run); err != nil {
+		if err := e.save(ctx, run); err != nil {
 			return StepResult{}, false, err
 		}
 		if delay > 0 {
@@ -348,23 +446,28 @@ func validateStepResult(result StepResult) error {
 	return nil
 }
 
-// save writes executor progress only while the stored run is still running
-// under the same lease owner. Lease fields are kept from the store because
-// heartbeats extend them independently of the executor's copy.
-func (e *Executor) save(ctx context.Context, run WorkflowRun) error {
+// save checks the current claim while holding the row lock. Keep the latest
+// heartbeat and use this write's revision for the next guarded update.
+func (e *Executor) save(ctx context.Context, run *WorkflowRun) error {
 	if e.store == nil {
 		return nil
 	}
-	_, err := e.store.Update(ctx, run.ID, func(current WorkflowRun) (WorkflowRun, error) {
-		if current.Status != StatusRunning || current.LeaseOwner != run.LeaseOwner {
+	updated, err := e.store.Update(ctx, run.ID, func(current WorkflowRun) (WorkflowRun, error) {
+		if current.Status != StatusRunning || !e.ownsClaim(current, *run) {
 			return current, runPreemptedError(current)
 		}
-		run.LeaseOwner = current.LeaseOwner
-		run.LeaseUntil = current.LeaseUntil
-		run.CreatedAt = current.CreatedAt
-		return run, nil
+		next := *run
+		next.LeaseUntil = current.LeaseUntil
+		next.CreatedAt = current.CreatedAt
+		return next, nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	run.CreatedAt = updated.CreatedAt
+	run.UpdatedAt = updated.UpdatedAt
+	run.LeaseUntil = updated.LeaseUntil
+	return nil
 }
 
 func applyStepResult(run *WorkflowRun, result StepResult) {

@@ -223,7 +223,7 @@ ON CONFLICT (id) DO UPDATE SET
 	lease_owner = excluded.lease_owner,
 	lease_until = excluded.lease_until,
 	created_at = excluded.created_at,
-	updated_at = excluded.updated_at`, args...); err != nil {
+	updated_at = GREATEST(workflow_runs.updated_at + INTERVAL '1 microsecond', excluded.updated_at)`, args...); err != nil {
 		return err
 	}
 	return saveStepRecords(ctx, db, run.ID, run.StepRecords)
@@ -381,6 +381,9 @@ func (s *Store) Update(ctx context.Context, id string, mutate func(workflowkit.W
 	if err != nil {
 		return workflowkit.WorkflowRun{}, err
 	}
+	if updated.ID != id {
+		return workflowkit.WorkflowRun{}, workflowkit.ErrRunIDChanged
+	}
 	if updated.CreatedAt.IsZero() {
 		updated.CreatedAt = current.CreatedAt
 	}
@@ -526,7 +529,8 @@ WITH claimable AS (
 	LIMIT 1
 )
 UPDATE workflow_runs AS runs
-SET lease_owner = $3, lease_until = $4, updated_at = $2
+SET lease_owner = $3, lease_until = $4,
+    updated_at = GREATEST(runs.updated_at + INTERVAL '1 microsecond', $2)
 FROM claimable
 WHERE runs.id = claimable.id
 RETURNING `+qualifiedRunColumns("runs"),
@@ -564,14 +568,30 @@ func (s *Store) ExtendLease(ctx context.Context, id string, workerID string, lea
 	if lease <= 0 {
 		return workflowkit.WorkflowRun{}, fmt.Errorf("lease must be greater than zero")
 	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// The lease may expire while waiting for a connection or the row lock.
+	// Check it against the store clock only once we own the lock.
+	run, err := getRun(ctx, tx, id, "FOR UPDATE")
+	if err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
 	current := now()
-	return s.updateLease(ctx, id, `
-UPDATE workflow_runs
-SET lease_until = $1, updated_at = $2
-WHERE id = $3
-  AND lease_owner = $4
-  AND lease_until > $2
-RETURNING `+runColumns, dbTime(current.Add(lease)), current, id, workerID)
+	if run.LeaseOwner != workerID || !run.LeaseUntil.After(current) {
+		return workflowkit.WorkflowRun{}, workflowkit.ErrWorkflowLeaseNotOwned
+	}
+	run.LeaseUntil = current.Add(lease).Truncate(time.Microsecond)
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET lease_until = $1 WHERE id = $2`, dbTime(run.LeaseUntil), id); err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
+	return run, nil
 }
 
 // ReleaseLease clears the lease of a run that is no longer running. A run
@@ -583,25 +603,19 @@ func (s *Store) ReleaseLease(ctx context.Context, id string, workerID string) (w
 	if workerID == "" {
 		return workflowkit.WorkflowRun{}, fmt.Errorf("worker id is required")
 	}
-	return s.updateLease(ctx, id, `
-UPDATE workflow_runs
-SET lease_owner = CASE WHEN status = $1 THEN lease_owner ELSE '' END,
-    lease_until = CASE WHEN status = $1 THEN $2::timestamptz ELSE NULL END,
-    updated_at = $2
-WHERE id = $3
-  AND lease_owner = $4
-RETURNING `+runColumns, string(workflowkit.StatusRunning), now(), id, workerID)
-}
-
-// updateLease runs a conditional lease UPDATE ... RETURNING. No row means the
-// run is missing or the caller does not own its lease.
-func (s *Store) updateLease(ctx context.Context, id string, query string, args ...any) (workflowkit.WorkflowRun, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return workflowkit.WorkflowRun{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	run, err := scanRun(tx.QueryRowContext(ctx, query, args...))
+	run, err := scanRun(tx.QueryRowContext(ctx, `
+UPDATE workflow_runs
+SET lease_owner = CASE WHEN status = $1 THEN lease_owner ELSE '' END,
+    lease_until = CASE WHEN status = $1 THEN $2::timestamptz ELSE NULL END,
+    updated_at = GREATEST(updated_at + INTERVAL '1 microsecond', $2)
+WHERE id = $3
+  AND lease_owner = $4
+RETURNING `+runColumns, string(workflowkit.StatusRunning), now(), id, workerID))
 	if errors.Is(err, sql.ErrNoRows) {
 		if _, err := getRun(ctx, tx, id, ""); err != nil {
 			return workflowkit.WorkflowRun{}, err
@@ -642,7 +656,8 @@ WITH expired AS (
 )
 UPDATE workflow_runs AS runs
 SET status = $3, error = $4, step_retries = 0, next_attempt_at = NULL,
-    lease_owner = '', lease_until = NULL, updated_at = $2
+    lease_owner = '', lease_until = NULL,
+    updated_at = GREATEST(runs.updated_at + INTERVAL '1 microsecond', $2)
 FROM expired
 WHERE runs.id = expired.id
 RETURNING `+qualifiedRunColumns("runs"),

@@ -114,6 +114,38 @@ func RunStoreConformance(t *testing.T, newStore NewStore) {
 		}
 	})
 
+	t.Run("update cannot move a run or overwrite another ID", func(t *testing.T) {
+		store := newStore(t)
+		ctx := t.Context()
+		for _, id := range []string{"source", "other"} {
+			if err := store.Save(ctx, workflowkit.WorkflowRun{
+				ID: id, InputRef: id, Status: workflowkit.StatusPending,
+				StepRecords: []workflowkit.StepRecord{{Name: id}},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for _, target := range []string{"other", "absent", ""} {
+			_, err := store.Update(ctx, "source", func(run workflowkit.WorkflowRun) (workflowkit.WorkflowRun, error) {
+				run.ID = target
+				run.StepRecords[0].Name = "changed"
+				return run, nil
+			})
+			if !errors.Is(err, workflowkit.ErrRunIDChanged) {
+				t.Fatalf("change ID to %q: %v", target, err)
+			}
+		}
+		for _, id := range []string{"source", "other"} {
+			run, err := store.Get(ctx, id)
+			if err != nil || run.ID != id || run.InputRef != id || len(run.StepRecords) != 1 || run.StepRecords[0].Name != id {
+				t.Fatalf("run %q changed: %+v, %v", id, run, err)
+			}
+		}
+		if _, err := store.Get(ctx, "absent"); !errors.Is(err, workflowkit.ErrRunNotFound) {
+			t.Fatalf("new ID persisted: %v", err)
+		}
+	})
+
 	t.Run("get returns not found", func(t *testing.T) {
 		store := newStore(t)
 		_, err := store.Get(context.Background(), "missing")
@@ -243,9 +275,80 @@ func RunQueueStoreConformance(t *testing.T, newStore NewStore) {
 	})
 }
 
+type heartbeatStep struct{ store workflowkit.QueueLeaseStore }
+
+func (heartbeatStep) Name() string { return "heartbeat" }
+
+func (step heartbeatStep) Run(ctx context.Context, run workflowkit.WorkflowRun) (workflowkit.StepResult, error) {
+	_, err := step.store.ExtendLease(ctx, run.ID, run.LeaseOwner, 3*time.Hour)
+	return workflowkit.StepResult{OutputRef: "receipt"}, err
+}
+
 func RunQueueLeaseStoreConformance(t *testing.T, newStore NewStore) {
 	t.Helper()
 	RunQueueStoreConformance(t, newStore)
+
+	t.Run("same worker can renew but cannot reuse an old claim", func(t *testing.T) {
+		store := queueLeaseStore(t, newStore)
+		ctx := t.Context()
+		if err := store.Save(ctx, workflowkit.WorkflowRun{ID: "leased", Status: workflowkit.StatusPending}); err != nil {
+			t.Fatal(err)
+		}
+		old, err := store.ClaimRunnable(ctx, "worker", time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := store.ReleaseLease(ctx, old.ID, old.LeaseOwner); err != nil {
+			t.Fatal(err)
+		}
+		current, err := store.ClaimRunnable(ctx, old.LeaseOwner, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		executor := workflowkit.NewExecutor(store, []workflowkit.Step{heartbeatStep{store}})
+		if _, err := executor.Run(ctx, old); !errors.Is(err, workflowkit.ErrRunPreempted) {
+			t.Fatalf("old claim: %v", err)
+		}
+		renewed, err := store.ExtendLease(ctx, current.ID, current.LeaseOwner, 2*time.Hour)
+		if err != nil || !renewed.LeaseUntil.After(current.LeaseUntil) {
+			t.Fatalf("heartbeat before start: %+v, %v", renewed, err)
+		}
+		run, err := executor.Run(ctx, current)
+		if err != nil || run.Status != workflowkit.StatusSucceeded || !run.LeaseUntil.After(renewed.LeaseUntil) {
+			t.Fatalf("current claim: %+v, %v", run, err)
+		}
+		stored, err := store.Get(ctx, current.ID)
+		if err != nil || !stored.LeaseUntil.Equal(run.LeaseUntil) || stored.OutputRef != "receipt" || len(stored.StepRecords) != 1 {
+			t.Fatalf("stored heartbeat and output: %+v, %v", stored, err)
+		}
+	})
+
+	t.Run("renewal must still be live after waiting for the run lock", func(t *testing.T) {
+		store := queueLeaseStore(t, newStore)
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		run := workflowkit.WorkflowRun{ID: "locked", Status: workflowkit.StatusRunning,
+			LeaseOwner: "worker", LeaseUntil: time.Now().Add(100 * time.Millisecond)}
+		if err := store.Save(ctx, run); err != nil {
+			t.Fatal(err)
+		}
+		renewed := make(chan error, 1)
+		_, err := store.Update(ctx, run.ID, func(current workflowkit.WorkflowRun) (workflowkit.WorkflowRun, error) {
+			go func() {
+				_, err := store.ExtendLease(ctx, run.ID, run.LeaseOwner, time.Hour)
+				renewed <- err
+			}()
+			// The heartbeat cannot own the row before this update completes.
+			time.Sleep(time.Until(current.LeaseUntil))
+			return current, nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := <-renewed; !errors.Is(err, workflowkit.ErrWorkflowLeaseNotOwned) {
+			t.Fatalf("late renewal: %v", err)
+		}
+	})
 
 	t.Run("extend lease requires current active owner", func(t *testing.T) {
 		store := queueLeaseStore(t, newStore)

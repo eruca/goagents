@@ -126,7 +126,7 @@ ON CONFLICT(id) DO UPDATE SET
 	lease_owner=excluded.lease_owner,
 	lease_until=excluded.lease_until,
 	created_at=excluded.created_at,
-	updated_at=excluded.updated_at
+	updated_at=MAX(workflow_runs.updated_at + 1, excluded.updated_at)
 `, row.ID, row.Status, row.InputRef, row.OutputRef, row.AgentRunID, row.AuditRef, row.Error,
 		row.ApprovalRef, row.WaitingReason, row.CurrentStep, row.CompletedStepsJSON,
 		row.StepAttemptsJSON, row.StepRetries, dbTime(row.NextAttemptAt), row.MetadataJSON,
@@ -256,6 +256,9 @@ func (s *Store) Update(ctx context.Context, id string, mutate func(workflowkit.W
 	updated, err := mutate(current)
 	if err != nil {
 		return workflowkit.WorkflowRun{}, err
+	}
+	if updated.ID != id {
+		return workflowkit.WorkflowRun{}, workflowkit.ErrRunIDChanged
 	}
 	if updated.CreatedAt.IsZero() {
 		updated.CreatedAt = current.CreatedAt
@@ -410,7 +413,7 @@ LIMIT 1
 
 	result, err := tx.ExecContext(ctx, `
 UPDATE workflow_runs
-SET lease_owner = ?, lease_until = ?, updated_at = ?
+SET lease_owner = ?, lease_until = ?, updated_at = MAX(updated_at + 1, ?)
 WHERE id = ?
   AND status = ?
   AND (lease_owner = '' OR lease_until <= ?)
@@ -425,10 +428,16 @@ WHERE id = ?
 	if affected == 0 {
 		return workflowkit.WorkflowRun{}, workflowkit.ErrNoRunnableWorkflow
 	}
+	// Return the exact revision acquired by this claim, even if another
+	// worker can reclaim it immediately after the transaction commits.
+	claimed, err := getRun(ctx, tx, id)
+	if err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
 	if err := tx.Commit(); err != nil {
 		return workflowkit.WorkflowRun{}, err
 	}
-	return s.Get(ctx, id)
+	return claimed, nil
 }
 
 func (s *Store) ExtendLease(ctx context.Context, id string, workerID string, lease time.Duration) (workflowkit.WorkflowRun, error) {
@@ -441,29 +450,30 @@ func (s *Store) ExtendLease(ctx context.Context, id string, workerID string, lea
 	if lease <= 0 {
 		return workflowkit.WorkflowRun{}, fmt.Errorf("lease must be greater than zero")
 	}
-	now := time.Now().UTC()
-	leaseUntil := now.Add(lease)
-	result, err := s.db.ExecContext(ctx, `
-UPDATE workflow_runs
-SET lease_until = ?, updated_at = ?
-WHERE id = ?
-  AND lease_owner = ?
-  AND lease_until > ?
-`, dbTime(leaseUntil), dbTime(now), id, workerID, dbTime(now))
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return workflowkit.WorkflowRun{}, err
 	}
-	affected, err := result.RowsAffected()
+	defer tx.Rollback()
+
+	// The lease may expire while waiting for a connection or the row lock.
+	// Check it against the store clock only once we own the lock.
+	run, err := getRun(ctx, tx, id)
 	if err != nil {
 		return workflowkit.WorkflowRun{}, err
 	}
-	if affected == 0 {
-		if _, err := s.Get(ctx, id); err != nil {
-			return workflowkit.WorkflowRun{}, err
-		}
+	current := time.Now().UTC()
+	if run.LeaseOwner != workerID || !run.LeaseUntil.After(current) {
 		return workflowkit.WorkflowRun{}, workflowkit.ErrWorkflowLeaseNotOwned
 	}
-	return s.Get(ctx, id)
+	run.LeaseUntil = current.Add(lease)
+	if _, err := tx.ExecContext(ctx, `UPDATE workflow_runs SET lease_until = ? WHERE id = ?`, dbTime(run.LeaseUntil), id); err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return workflowkit.WorkflowRun{}, err
+	}
+	return run, nil
 }
 
 func (s *Store) ReleaseLease(ctx context.Context, id string, workerID string) (workflowkit.WorkflowRun, error) {
@@ -479,7 +489,7 @@ func (s *Store) ReleaseLease(ctx context.Context, id string, workerID string) (w
 UPDATE workflow_runs
 SET lease_owner = CASE WHEN status = ? THEN lease_owner ELSE '' END,
     lease_until = CASE WHEN status = ? THEN ? ELSE 0 END,
-    updated_at = ?
+    updated_at = MAX(updated_at + 1, ?)
 WHERE id = ?
   AND lease_owner = ?
 `, string(workflowkit.StatusRunning), string(workflowkit.StatusRunning), dbTime(now), dbTime(now), id, workerID)
@@ -538,7 +548,7 @@ ORDER BY id ASC
 	for _, id := range ids {
 		if _, err := tx.ExecContext(ctx, `
 UPDATE workflow_runs
-SET status = ?, error = ?, step_retries = 0, next_attempt_at = 0, lease_owner = '', lease_until = 0, updated_at = ?
+SET status = ?, error = ?, step_retries = 0, next_attempt_at = 0, lease_owner = '', lease_until = 0, updated_at = MAX(updated_at + 1, ?)
 WHERE id = ?
 `, string(workflowkit.StatusFailed), reason, dbTime(now), id); err != nil {
 			return nil, err
