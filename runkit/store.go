@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/eruca/goagents/internal/metacopy"
 )
 
 var ErrRunNotFound = errors.New("run not found")
@@ -215,9 +217,5 @@ func cloneMetadata(metadata map[string]any) map[string]any {
 	if len(metadata) == 0 {
 		return nil
 	}
-	out := make(map[string]any, len(metadata))
-	for key, value := range metadata {
-		out[key] = value
-	}
-	return out
+	return metacopy.Clone(metadata)
 }

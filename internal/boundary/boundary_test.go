@@ -16,26 +16,27 @@ const modulePath = "github.com/eruca/goagents/"
 // may depend on, directly or transitively. The longest matching prefix wins.
 // Example programs under examples/ directories may depend on anything.
 var allowedDeps = map[string][]string{
-	"artifactkit":             nil,
+	"internal/metacopy":       nil,
+	"artifactkit":             {"internal/metacopy"},
 	"contextkit":              nil,
-	"contextkit/agentadapter": {"contextkit", "goagent"},
+	"contextkit/agentadapter": {"contextkit", "goagent", "internal/metacopy"},
 	"contextkit/pgarchive":    {"contextkit"},
 	"evalkit":                 nil,
-	"evalkit/runtrace":        {"evalkit", "goagent", "llmkit", "runkit", "workflowkit"},
-	"goagent":                 nil,
+	"evalkit/runtrace":        {"evalkit", "goagent", "llmkit", "runkit", "workflowkit", "internal/metacopy"},
+	"goagent":                 {"internal/metacopy"},
 	"hostkit":                 nil,
 	"llmkit":                  nil,
-	"llmkit/adapters/goagent": {"llmkit", "goagent"},
-	"mcpkit":                  {"goagent"},
-	"mcpkit/officialsdk":      {"mcpkit", "goagent"},
+	"llmkit/adapters/goagent": {"llmkit", "goagent", "internal/metacopy"},
+	"mcpkit":                  {"goagent", "internal/metacopy"},
+	"mcpkit/officialsdk":      {"mcpkit", "goagent", "internal/metacopy"},
 	"memorykit":               nil,
-	"memorykit/agentadapter":  {"memorykit", "goagent"},
+	"memorykit/agentadapter":  {"memorykit", "goagent", "internal/metacopy"},
 	"ocrs":                    nil,
-	"runkit":                  {"goagent"},
+	"runkit":                  {"goagent", "internal/metacopy"},
 	"skillkit":                nil,
-	"skillkit/agentadapter":   {"skillkit", "goagent"},
-	"workflowkit":             nil,
-	"workflowkit/agentstep":   {"workflowkit", "goagent"},
+	"skillkit/agentadapter":   {"skillkit", "goagent", "internal/metacopy"},
+	"workflowkit":             {"internal/metacopy"},
+	"workflowkit/agentstep":   {"workflowkit", "goagent", "internal/metacopy"},
 }
 
 func TestKitDependencyBoundaries(t *testing.T) {
@@ -47,7 +48,7 @@ func TestKitDependencyBoundaries(t *testing.T) {
 	for line := range strings.SplitSeq(strings.TrimSpace(string(output)), "\n") {
 		fields := strings.Fields(line)
 		pkg := strings.TrimPrefix(fields[0], modulePath)
-		if isExample(pkg) || strings.HasPrefix(pkg, "internal/") {
+		if isExample(pkg) || pkg == "internal/boundary" {
 			continue
 		}
 		rule, ok := matchRule(pkg)
@@ -90,6 +91,9 @@ func matchRule(pkg string) (string, bool) {
 }
 
 func kitOf(pkg string) string {
+	if strings.HasPrefix(pkg, "internal/") {
+		return pkg
+	}
 	kit, _, _ := strings.Cut(pkg, "/")
 	return kit
 }
