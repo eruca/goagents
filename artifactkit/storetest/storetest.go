@@ -13,6 +13,26 @@ type NewStore func(*testing.T) artifactkit.Store
 func RunStoreConformance(t *testing.T, newStore NewStore) {
 	t.Helper()
 
+	t.Run("discard unpublished object", func(t *testing.T) {
+		store, ok := newStore(t).(artifactkit.DiscardStore)
+		if !ok {
+			return
+		}
+		ctx := t.Context()
+		const ref = "artifact:unpublished"
+		if err := store.Put(ctx, artifactkit.Artifact{Ref: ref}); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			if err := store.Discard(ctx, ref); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := store.Get(ctx, ref); !errors.Is(err, artifactkit.ErrArtifactNotFound) {
+				t.Fatalf("discarded object: %v", err)
+			}
+		}
+	})
+
 	t.Run("put get and copy semantics", func(t *testing.T) {
 		store := newStore(t)
 		ctx := context.Background()

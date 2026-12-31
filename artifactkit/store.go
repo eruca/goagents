@@ -24,6 +24,14 @@ type Store interface {
 	Get(context.Context, string) (Artifact, error)
 }
 
+// DiscardStore can remove an unpublished, request-unique reference after a
+// failed create. The owner must first verify that no workflow uses the ref.
+// Repeating Discard on an absent object succeeds.
+type DiscardStore interface {
+	Store
+	Discard(context.Context, string) error
+}
+
 type MemoryStore struct {
 	mu        sync.RWMutex
 	artifacts map[string]Artifact
@@ -57,6 +65,16 @@ func (s *MemoryStore) Get(ctx context.Context, ref string) (Artifact, error) {
 		return Artifact{}, fmt.Errorf("%w: %s", ErrArtifactNotFound, ref)
 	}
 	return cloneArtifact(artifact), nil
+}
+
+func (s *MemoryStore) Discard(ctx context.Context, ref string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.artifacts, ref)
+	return nil
 }
 
 func cloneArtifact(artifact Artifact) Artifact {

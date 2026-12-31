@@ -108,6 +108,18 @@ ON CONFLICT (ref) DO UPDATE SET
 	return nil
 }
 
+// Discard removes a request-unique object that the caller never published.
+func (s *Store) Discard(ctx context.Context, ref string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !storableRef(ref) {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, "DELETE FROM artifacts WHERE ref = $1", ref)
+	return err
+}
+
 // Get returns the artifact stored under ref, or an error wrapping
 // artifactkit.ErrArtifactNotFound.
 func (s *Store) Get(ctx context.Context, ref string) (artifactkit.Artifact, error) {
